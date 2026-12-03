@@ -6,6 +6,7 @@ newoption {
 	allowed		= {
 		{ "glfw",	"GLFW" },
 		{ "sdl2",	"SDL2" },
+		{ "sdl3",	"SDL3" },
 	},
 }
 
@@ -27,7 +28,19 @@ newoption {
 	trigger     = "sdl2dir",
 	value       = "PATH",
 	description = "Directory of sdl2",
-	default     = "../SDL2-2.0.14",
+	default     = "../SDL2-2.32.10",
+}
+
+newoption {
+	trigger     = "sdl3dir",
+	value       = "PATH",
+	description = "Directory of sdl3",
+	default     = "../SDL3-3.2.22",
+}
+
+newoption {
+	trigger     = "freesce",
+	description = "ps2: build against freesce with its own ee-gcc 2.9, instead of the SCE SDK"
 }
 
 workspace "librw"
@@ -55,8 +68,8 @@ workspace "librw"
 	filter "configurations:Release*"
 		defines { "NDEBUG" }
 		optimize "On"
-	filter "configurations:ReleaseStatic"
-		staticruntime("On")
+--	filter "configurations:ReleaseStatic"
+--		staticruntime("On")
 
 	filter { "platforms:*null" }
 		defines { "RW_NULL" }
@@ -64,16 +77,43 @@ workspace "librw"
 		defines { "RW_GL3" }
 		if _OPTIONS["gfxlib"] == "sdl2" then
 			defines { "LIBRW_SDL2" }
+		elseif _OPTIONS["gfxlib"] == "sdl3" then
+			defines { "LIBRW_SDL3" }
+		elseif _OPTIONS["gfxlib"] == "glfw" then
+			defines { "LIBRW_GLFW" }
 		end
 	filter { "platforms:*d3d9" }
 		defines { "RW_D3D9" }
 	filter { "platforms:ps2" }
 		defines { "RW_PS2" }
 		toolset "gcc"
-		gccprefix 'ee-'
-		buildoptions { "-nostdlib", "-fno-common" }
-		includedirs { "$(PS2SDK)/ee/include", "$(PS2SDK)/common/include" }
 		optimize "Off"
+		if _OPTIONS["freesce"] then
+			-- freesce, by the xtc convention: two roots, two axes.
+			-- FREESCE is the SDK vintage -- a tree root with
+			-- ee/include and ee/lib under it, which is how an
+			-- install and a git worktree are both laid out -- and
+			-- FREESCE_GCC is the compiler root (an env var read by
+			-- the tools/freesce wrappers), which is not
+			-- SDK-versioned and so does not derive from it. Both
+			-- default to /usr/local/freesce. A premake-time choice
+			-- because the 2.9 and 3.2 C++ ABIs don't link: one
+			-- flavor per generated tree. The wrappers also strip
+			-- premake's gcc-3-style dependency flags, which the
+			-- 2.9 driver rejects.
+			gccprefix '../tools/freesce/ee-'
+			buildoptions { "-fno-common", "-fno-exceptions", "-mno-abicalls", "-G0" }
+			makesettings [[
+FREESCE ?= /usr/local/freesce
+FREESCE_GCC ?= /usr/local/freesce/ee/gcc
+export FREESCE_GCC
+]]
+			includedirs { "$(FREESCE)/ee/include" }
+		else
+			gccprefix 'ee-'
+			buildoptions { "-nostdlib", "-fno-common" }
+			includedirs { "$(PS2SDK)/ee/include", "$(PS2SDK)/common/include" }
+		end
 
 	filter { "platforms:*amd64*" }
 		architecture "x86_64"
@@ -107,6 +147,20 @@ workspace "librw"
 	Libdir = "lib/%{cfg.platform}/%{cfg.buildcfg}"
 	Bindir = "bin/%{cfg.platform}/%{cfg.buildcfg}"
 
+function vucode()
+	-- with --freesce, its own dvp-as by its root, not from PATH
+	local dvpas = _OPTIONS["freesce"]
+		and '$(or $(FREESCE_GCC),/usr/local/freesce/ee/gcc)/bin/ee-dvp-as'
+		or 'ee-dvp-as'
+	filter "files:**.dsm"
+		buildmessage 'dvp-as %{file.name}'
+		buildcommands {
+			'cpp -x assembler-with-cpp "%{file.abspath}" | ' .. dvpas .. ' -I "%{file.directory}" -o "%{cfg.objdir}/%{file.basename}.o"'
+		}
+		buildoutputs { '%{cfg.objdir}/%{file.basename}.o' }
+	filter {}
+end
+
 project "librw"
 	kind "StaticLib"
 	targetname "rw"
@@ -116,6 +170,10 @@ project "librw"
 	files { "src/*/*.*" }
 	filter { "platforms:*gl3" }
 		files { "src/gl/glad/*.*" }
+        vucode()
+        filter { "platforms:ps2" }
+                files { "src/ps2/vu1/*.dsm" }
+
 
 project "dumprwtree"
 	kind "ConsoleApp"
@@ -131,21 +189,27 @@ function findlibs()
 		links { "GL" }
 		if _OPTIONS["gfxlib"] == "glfw" then
 			links { "glfw" }
-		else
+		elseif _OPTIONS["gfxlib"] == "sdl2" then
 			links { "SDL2" }
+		elseif _OPTIONS["gfxlib"] == "sdl3" then
+			links { "SDL3" }
 		end
 	filter { "platforms:win-amd64-gl3" }
 		libdirs { path.join(_OPTIONS["glfwdir64"], "lib-vc2015") }
 		libdirs { path.join(_OPTIONS["sdl2dir"], "lib/x64") }
+		libdirs { path.join(_OPTIONS["sdl3dir"], "lib/x64") }
 	filter { "platforms:win-x86-gl3" }
 		libdirs { path.join(_OPTIONS["glfwdir32"], "lib-vc2015") }
 		libdirs { path.join(_OPTIONS["sdl2dir"], "lib/x86") }
+		libdirs { path.join(_OPTIONS["sdl3dir"], "lib/x86") }
 	filter { "platforms:win*gl3" }
 		links { "opengl32" }
 		if _OPTIONS["gfxlib"] == "glfw" then
 			links { "glfw3" }
-		else
+		elseif _OPTIONS["gfxlib"] == "sdl2" then
 			links { "SDL2" }
+		elseif _OPTIONS["gfxlib"] == "sdl3" then
+			links { "SDL3" }
 		end
 	filter { "platforms:*d3d9" }
 		links { "gdi32", "d3d9" }
@@ -174,15 +238,6 @@ function skeltool(dir)
 	libdirs { Libdir }
 	links { "librw" }
 	findlibs()
-end
-
-function vucode()
-	filter "files:**.dsm"
-		buildcommands {
-			'cpp "%{file.relpath}" | dvp-as -o "%{cfg.objdir}/%{file.basename}.o"'
-		}
-		buildoutputs { '%{cfg.objdir}/%{file.basename}.o' }
-	filter {}
 end
 
 project "playground"
@@ -241,6 +296,22 @@ project "im3d"
 	removeplatforms { "*null" }
 	removeplatforms { "ps2" }
 
+project "demoreel"
+	kind "WindowedApp"
+	characterset ("MBCS")
+	skeltool("demoreel")
+	entrypoint("WinMainCRTStartup")
+	removeplatforms { "*null" }
+	removeplatforms { "ps2" } -- for now
+
+project "clumpview"
+	kind "WindowedApp"
+	characterset ("MBCS")
+	skeltool("clumpview")
+	entrypoint("WinMainCRTStartup")
+	removeplatforms { "*null" }
+	removeplatforms { "ps2" } -- has its own Makefile
+
 project "ska2anm"
 	kind "ConsoleApp"
 	characterset ("MBCS")
@@ -254,18 +325,18 @@ project "ska2anm"
 	findlibs()
 	removeplatforms { "*gl3", "*d3d9", "*ps2" }
 
-project "ps2test"
-	kind "ConsoleApp"
-	targetdir (Bindir)
-	vucode()
-	removeplatforms { "*gl3", "*d3d9", "*null" }
-	targetextension '.elf'
-	includedirs { "." }
-	files { "tools/ps2test/*.cpp",
-	        "tools/ps2test/vu/*.dsm",
-	        "tools/ps2test/*.h" }
-	libdirs { "$(PS2SDK)/ee/lib" }
-	links { "librw" }
+--project "ps2test"
+--	kind "ConsoleApp"
+--	targetdir (Bindir)
+--	vucode()
+--	removeplatforms { "*gl3", "*d3d9", "*null" }
+--	targetextension '.elf'
+--	includedirs { "." }
+--	files { "tools/ps2test/*.cpp",
+--	        "tools/ps2test/vu/*.dsm",
+--	        "tools/ps2test/*.h" }
+--	libdirs { "$(PS2SDK)/ee/lib" }
+--	links { "librw" }
 
 --project "ps2rastertest"
 --	kind "ConsoleApp"
