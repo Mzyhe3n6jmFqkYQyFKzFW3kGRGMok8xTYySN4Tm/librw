@@ -210,11 +210,12 @@ void*
 createTexture(int32 width, int32 height, int32 numlevels, uint32 usage, uint32 format)
 {
 #ifdef RW_D3D9
-	IDirect3DTexture9 *tex;
-	d3ddevice->CreateTexture(width, height, numlevels, usage,
+	IDirect3DTexture9 *tex = nil;
+	HRESULT hr = d3ddevice->CreateTexture(width, height, numlevels, usage,
 	                      (D3DFORMAT)format, D3DPOOL_MANAGED, &tex, nil);
-	if(tex)
-		d3d9Globals.numTextures++;
+	if(FAILED(hr) || tex == nil)
+		return nil;
+	d3d9Globals.numTextures++;
 	return tex;
 #else
 	int32 w = width;
@@ -455,14 +456,14 @@ rasterCreateCameraTexture(Raster *raster)
 	else
 		levels = 1;
 
-	IDirect3DTexture9 *tex;
-	d3ddevice->CreateTexture(raster->width, raster->height,
+	IDirect3DTexture9 *tex = nil;
+	HRESULT hr = d3ddevice->CreateTexture(raster->width, raster->height,
 				levels,
 				(natras->autogenMipmap ? D3DUSAGE_AUTOGENMIPMAP : 0) | D3DUSAGE_RENDERTARGET,
 				(D3DFORMAT)natras->format, D3DPOOL_DEFAULT, &tex, nil);
 	assert(natras->texture == nil);
 	natras->texture = tex;
-	if(natras->texture == nil){
+	if(FAILED(hr) || natras->texture == nil){
 		RWERROR((ERR_NOTEXTURE));
 		return nil;
 	}
