@@ -41,50 +41,6 @@ const char *allocLocation;
 void *malloc_h(size_t sz, uint32 hint) { if(sz == 0) return nil; return malloc(sz); }
 void *realloc_h(void *p, size_t sz, uint32 hint) { return realloc(p, sz); }
 
-// Accounting wrapper: every Rw allocation carries its size in front of the
-// block, so the engine's memory budget can debit and credit it. The offset is
-// 16 bytes, which keeps malloc's alignment.
-extern "C" void PoolBudgetAccountRw(long long delta);
-
-#define RW_ACC_OFF 16
-
-void *malloc_acc(size_t sz, uint32 hint)
-{
-	if(sz == 0) return nil;
-	uint8 *p = (uint8*)malloc(sz + RW_ACC_OFF);
-	if(p == nil) return nil;
-	*(size_t*)p = sz;
-	PoolBudgetAccountRw((long long)sz);
-	return p + RW_ACC_OFF;
-}
-
-void *realloc_acc(void *ptr, size_t sz, uint32 hint)
-{
-	if(ptr == nil) return malloc_acc(sz, hint);
-
-	uint8 *base = (uint8*)ptr - RW_ACC_OFF;
-	size_t old = *(size_t*)base;
-	if(sz == 0){
-		PoolBudgetAccountRw(-(long long)old);
-		free(base);
-		return nil;
-	}
-
-	uint8 *p = (uint8*)realloc(base, sz + RW_ACC_OFF);
-	if(p == nil) return nil;
-	*(size_t*)p = sz;
-	PoolBudgetAccountRw((long long)sz - (long long)old);
-	return p + RW_ACC_OFF;
-}
-
-void free_acc(void *ptr)
-{
-	if(ptr == nil) return;
-	uint8 *base = (uint8*)ptr - RW_ACC_OFF;
-	PoolBudgetAccountRw(-(long long)*(size_t*)base);
-	free(base);
-}
-
 struct MemoryBlock
 {
 	size_t sz;
@@ -211,9 +167,9 @@ char *strdup_LOC(const char *s, uint32 hint, const char *here) {
 }
 
 MemoryFunctions defaultMemfuncs = {
-	malloc_acc,
-	realloc_acc,
-	free_acc,
+	malloc_h,
+	realloc_h,
+	free,
 	nil,
 	nil
 };
