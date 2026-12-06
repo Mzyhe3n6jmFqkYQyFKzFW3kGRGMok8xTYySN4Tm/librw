@@ -17,6 +17,42 @@
 #define PLUGIN_ID 0
 
 namespace rw {
+
+// see d3d.cpp: native resources are reported to the engine's memory budget
+#ifdef RW_D3D9
+extern "C" void PoolBudgetAccountVideo(long long delta);
+
+static uint32
+d3dTextureBytes9(IDirect3DTexture9 *tex)
+{
+	if(tex == nil)
+		return 0;
+	uint32 size = 0;
+	uint32 levels = tex->GetLevelCount();
+	for(uint32 l = 0; l < levels; l++){
+		D3DSURFACE_DESC desc;
+		if(SUCCEEDED(tex->GetLevelDesc(l, &desc))){
+			uint32 w = desc.Width, h = desc.Height;
+			size += w * h * (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8 ||
+			                 desc.Format == D3DFMT_A2B10G10R10 || desc.Format == D3DFMT_A16B16G16R16F ? 4 : 2);
+		}
+	}
+	return size;
+}
+
+static uint32
+d3dSurfaceBytes9(IDirect3DSurface9 *surf)
+{
+	if(surf == nil)
+		return 0;
+	D3DSURFACE_DESC desc;
+	if(FAILED(surf->GetDesc(&desc)))
+		return 0;
+	uint32 bpp = desc.Format == D3DFMT_D16 ? 2 : 4;
+	return desc.Width * desc.Height * bpp;
+}
+#endif
+
 namespace d3d {
 
 #ifdef RW_D3D9
@@ -1028,6 +1064,7 @@ releaseVidmemRasters(void)
 		case Raster::ZBUFFER:
 			// we'll leave the default surface dangling so we can tell the difference
 			if(natras->texture != d3d9Globals.defaultDepthSurf){
+				PoolBudgetAccountVideo(-(long long)d3dSurfaceBytes9((IDirect3DSurface9*)natras->texture));
 				((IDirect3DSurface9*)natras->texture)->Release();
 				natras->texture = nil;
 			}
@@ -1054,8 +1091,10 @@ recreateVidmemRasters(void)
 						D3DUSAGE_RENDERTARGET,
 						(D3DFORMAT)natras->format, D3DPOOL_DEFAULT, &tex, nil);
 			natras->texture = tex;
-			if(natras->texture)
+			if(natras->texture){
 				d3d9Globals.numTextures++;
+				PoolBudgetAccountVideo((long long)d3dTextureBytes9(tex));
+			}
 			break;
 		}
 
@@ -1074,6 +1113,7 @@ recreateVidmemRasters(void)
 					d3d9Globals.present.MultiSampleType, d3d9Globals.present.MultiSampleQuality,
 					FALSE, &surf, nil);
 				natras->texture = surf;
+				PoolBudgetAccountVideo((long long)d3dSurfaceBytes9(surf));
 			}
 			break;
 		}

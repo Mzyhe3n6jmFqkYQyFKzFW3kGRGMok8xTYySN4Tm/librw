@@ -81,6 +81,40 @@ calculateTextureSize(uint32 width, uint32 height, uint32 depth, uint32 format)
 	}
 }
 
+// Native resources on the D3D9 device are memory the engine should know about:
+// managed textures and the vertex buffers it keeps are part of the process, and
+// the rest is video memory the game competes for. They are reported to the
+// engine's budget under their own name.
+#ifdef RW_D3D9
+extern "C" void PoolBudgetAccountVideo(long long delta);
+
+static uint32
+textureBytes(IDirect3DTexture9 *tex)
+{
+	if(tex == nil)
+		return 0;
+	uint32 size = 0;
+	uint32 levels = tex->GetLevelCount();
+	for(uint32 l = 0; l < levels; l++){
+		D3DSURFACE_DESC desc;
+		if(SUCCEEDED(tex->GetLevelDesc(l, &desc)))
+			size += calculateTextureSize(desc.Width, desc.Height, 1, desc.Format);
+	}
+	return size;
+}
+
+static uint32
+surfaceBytes(IDirect3DSurface9 *surf)
+{
+	if(surf == nil)
+		return 0;
+	D3DSURFACE_DESC desc;
+	if(FAILED(surf->GetDesc(&desc)))
+		return 0;
+	return calculateTextureSize(desc.Width, desc.Height, 1, desc.Format);
+}
+#endif
+
 int vertFormatMap[] = {
 	-1, VERT_FLOAT2, VERT_FLOAT3, VERT_FLOAT4, VERT_ARGB, VERT_RGBA /* blend indices */
 };
@@ -94,8 +128,12 @@ createIndexBuffer(uint32 length, bool dynamic)
 		d3ddevice->CreateIndexBuffer(length, D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ibuf, 0);
 	else
 		d3ddevice->CreateIndexBuffer(length, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ibuf, 0);
-	if(ibuf)
+	if(ibuf){
 		d3d9Globals.numIndexBuffers++;
+		D3DINDEXBUFFER_DESC desc;
+		if(SUCCEEDED(ibuf->GetDesc(&desc)))
+			PoolBudgetAccountVideo((long long)desc.Size);
+	}
 	return ibuf;
 #else
 	return rwNewT(uint8, length, MEMDUR_EVENT | ID_DRIVER);
@@ -107,6 +145,9 @@ destroyIndexBuffer(void *indexBuffer)
 {
 #ifdef RW_D3D9
 	if(indexBuffer){
+		D3DINDEXBUFFER_DESC desc;
+		if(SUCCEEDED(((IDirect3DIndexBuffer9*)indexBuffer)->GetDesc(&desc)))
+			PoolBudgetAccountVideo(-(long long)desc.Size);
 		if(((IUnknown*)indexBuffer)->Release() != 0)
 			printf("indexBuffer wasn't destroyed\n");
 		d3d9Globals.numIndexBuffers--;
@@ -154,8 +195,12 @@ createVertexBuffer(uint32 length, uint32 fvf, bool dynamic)
 		d3ddevice->CreateVertexBuffer(length, D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC, fvf, D3DPOOL_DEFAULT, &vbuf, 0);
 	else
 		d3ddevice->CreateVertexBuffer(length, D3DUSAGE_WRITEONLY, fvf, D3DPOOL_MANAGED, &vbuf, 0);
-	if(vbuf)
+	if(vbuf){
 		d3d9Globals.numVertexBuffers++;
+		D3DVERTEXBUFFER_DESC desc;
+		if(SUCCEEDED(vbuf->GetDesc(&desc)))
+			PoolBudgetAccountVideo((long long)desc.Size);
+	}
 	return vbuf;
 #else
 	(void)fvf;
@@ -168,6 +213,9 @@ destroyVertexBuffer(void *vertexBuffer)
 {
 #ifdef RW_D3D9
 	if(vertexBuffer){
+		D3DVERTEXBUFFER_DESC desc;
+		if(SUCCEEDED(((IDirect3DVertexBuffer9*)vertexBuffer)->GetDesc(&desc)))
+			PoolBudgetAccountVideo(-(long long)desc.Size);
 		if(((IUnknown*)vertexBuffer)->Release() != 0)
 			printf("vertexBuffer wasn't destroyed\n");
 		d3d9Globals.numVertexBuffers--;
@@ -216,6 +264,7 @@ createTexture(int32 width, int32 height, int32 numlevels, uint32 usage, uint32 f
 	if(FAILED(hr) || tex == nil)
 		return nil;
 	d3d9Globals.numTextures++;
+	PoolBudgetAccountVideo((long long)textureBytes(tex));
 	return tex;
 #else
 	int32 w = width;
@@ -256,6 +305,7 @@ destroyTexture(void *texture)
 {
 #ifdef RW_D3D9
 	if(texture){
+		PoolBudgetAccountVideo(-(long long)textureBytes((IDirect3DTexture9*)texture));
 		if(((IUnknown*)texture)->Release() != 0)
 			printf("texture wasn't destroyed\n");
 		d3d9Globals.numTextures--;
@@ -468,6 +518,7 @@ rasterCreateCameraTexture(Raster *raster)
 		return nil;
 	}
 	d3d9Globals.numTextures++;
+	PoolBudgetAccountVideo((long long)textureBytes(tex));
 	addVidmemRaster(raster);
 	return raster;
 }
@@ -509,6 +560,7 @@ rasterCreateZbuffer(Raster *raster)
 			FALSE, &surf, nil);
 		assert(natras->texture == nil);
 		natras->texture = surf;
+		PoolBudgetAccountVideo((long long)surfaceBytes((IDirect3DSurface9*)surf));
 		if(natras->texture == nil){
 			RWERROR((ERR_NOTEXTURE));
 			return nil;
@@ -1049,8 +1101,10 @@ destroyNativeRaster(void *object, int32 offset, int32)
 #ifdef RW_D3D9
 		if(raster->flags & Raster::DONTALLOCATE)
 			break;
-		if(natras->texture != d3d9Globals.defaultDepthSurf)
+		if(natras->texture != d3d9Globals.defaultDepthSurf){
+			PoolBudgetAccountVideo(-(long long)surfaceBytes((IDirect3DSurface9*)natras->texture));
 			((IDirect3DSurface9*)natras->texture)->Release();
+		}
 		natras->texture = nil;
 #endif
 		break;
