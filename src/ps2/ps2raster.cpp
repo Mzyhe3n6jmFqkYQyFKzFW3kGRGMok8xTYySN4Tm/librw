@@ -86,7 +86,7 @@ mallocalign(size_t size, int32 alignment)
 {
 	void *p;
 	void **pp;
-	p = rwMalloc(size + alignment + sizeof(void*), MEMDUR_EVENT | ID_RASTERPS2);
+	p = rwMalloc(size + alignment + sizeof(void*), memHint(MEMDUR_EVENT, ID_RASTERPS2));
 	if(p == nil) return nil;
 	pp = (void**)(((uintptr)p + sizeof(void*) + alignment)&~(alignment-1));
 	pp[-1] = p;

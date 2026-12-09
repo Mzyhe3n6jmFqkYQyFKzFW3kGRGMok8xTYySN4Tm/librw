@@ -84,14 +84,14 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 		RWERROR((ERR_VERSION, vers));
 		return nil;
 	}
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	geometry->instData = header;
 	header->platform = PLATFORM_XBOX;
 
 	int32 size = stream->readI32();
 	// The 0x18 byte are the resentryheader.
 	// We don't have it but it's used for alignment.
-	header->data = rwNewT(uint8, size + 0x18, MEMDUR_EVENT | ID_GEOMETRY);
+	header->data = rwNewT(uint8, size + 0x18, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	uint8 *p = header->data+0x18+4;
 	stream->read8(p, size-4);
 
@@ -106,7 +106,7 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 	header->vertexAlpha = *(bool32*)p; p += 4;
 	p += 8; // skip begin, end pointers
 
-	InstanceData *inst  = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceData *inst  = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	header->begin = inst;
 	for(int i = 0; i < header->numMeshes; i++){
 		inst->minVert = *(uint32*)p; p += 4;
@@ -120,7 +120,7 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 	}
 	header->end = inst;
 
-	header->vertexBuffer = rwNewT(uint8, header->stride*header->numVertices, MEMDUR_EVENT | ID_GEOMETRY);
+	header->vertexBuffer = rwNewT(uint8, header->stride*header->numVertices, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	stream->read8(header->vertexBuffer, header->stride*header->numVertices);
 	return stream;
 }
@@ -202,7 +202,7 @@ instance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	// TODO: allow for REINSTANCE (or not, xbox can't render)
 	if(geo->instData)
 		return;
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	MeshHeader *meshh = geo->meshHeader;
 	geo->instData = header;
 	header->platform = PLATFORM_XBOX;
@@ -213,7 +213,7 @@ instance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 		header->size += (mesh++->numIndices*2 + 0xF) & ~0xF;
 	// The 0x18 byte are the resentryheader.
 	// We don't have it but it's used for alignment.
-	header->data = rwNewT(uint8, header->size + 0x18, MEMDUR_EVENT | ID_GEOMETRY);
+	header->data = rwNewT(uint8, header->size + 0x18, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	header->serialNumber = meshh->serialNum;
 	header->numMeshes = meshh->numMeshes;
 	header->primType = meshh->flags == MeshHeader::TRISTRIP ?
@@ -224,7 +224,7 @@ instance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	header->stride = 0;
 	header->vertexBuffer = nil;
 
-	InstanceData *inst = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceData *inst = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	header->begin = inst;
 	mesh = meshh->getMeshes();
 	uint8 *indexbuf = (uint8*)header->data + ((0x18 + 0x24 + header->numMeshes*0x18 + 0xF)&~0xF);
@@ -319,7 +319,7 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header)
 	if(*vertexFmt == 0)
 		*vertexFmt = makeVertexFmt(geo->flags, geo->numTexCoordSets);
 	header->stride = getVertexFmtStride(*vertexFmt);
-	header->vertexBuffer = rwNewT(uint8, header->stride*header->numVertices, MEMDUR_EVENT | ID_GEOMETRY);
+	header->vertexBuffer = rwNewT(uint8, header->stride*header->numVertices, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	uint8 *dst = (uint8*)header->vertexBuffer;
 
 	uint32 fmt = *vertexFmt;
@@ -501,7 +501,7 @@ createTexture(int32 width, int32 height, int32 numlevels, uint32 format)
 	}
 	size = (size+3)&~3;
 	uint8 *data = (uint8*)rwNew(sizeof(RasterLevels)+sizeof(RasterLevels::Level)*(numlevels-1)+size,
-		MEMDUR_EVENT | ID_DRIVER);
+		memHint(MEMDUR_EVENT, ID_DRIVER));
 	RasterLevels *levels = (RasterLevels*)data;
 	data += sizeof(RasterLevels)+sizeof(RasterLevels::Level)*(numlevels-1);
 	levels->numlevels = numlevels;
@@ -570,7 +570,7 @@ rasterCreateTexture(Raster *raster)
 	int32 levels;
 
 	if(natras->format == D3DFMT_P8)
-		natras->palette = (uint8*)rwNew(4*256, MEMDUR_EVENT | ID_DRIVER);
+		natras->palette = (uint8*)rwNew(4*256, memHint(MEMDUR_EVENT, ID_DRIVER));
 	levels = Raster::calculateNumLevels(raster->width, raster->height);
 	assert(natras->texture == nil);
 	natras->texture = createTexture(raster->width, raster->height,

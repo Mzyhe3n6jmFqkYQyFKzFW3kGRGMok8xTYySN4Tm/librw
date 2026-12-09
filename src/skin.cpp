@@ -55,7 +55,7 @@ copySkin(void *dst, void *src, int32 offset, int32)
 	Geometry *geometry = (Geometry*)src;
 	assert(geometry->instData == nil);
 	assert(((Geometry*)src)->numVertices == ((Geometry*)dst)->numVertices);
-	Skin *dstskin = rwNewT(Skin, 1, MEMDUR_EVENT | ID_SKIN);
+	Skin *dstskin = rwNewT(Skin, 1, memHint(MEMDUR_EVENT, ID_SKIN));
 	*PLUGINOFFSET(Skin*, dst, offset) = dstskin;
 	dstskin->numBones = srcskin->numBones;
 	dstskin->numUsedBones = srcskin->numUsedBones;
@@ -83,7 +83,7 @@ readSkinSplitData(Stream *stream, Skin *skin)
 	skin->rleSize = stream->readI32();
 	if(skin->numMeshes){
 		sz = skin->numBones + 2*(skin->numMeshes+skin->rleSize);
-		data = (int8*)rwMalloc(sz, MEMDUR_EVENT | ID_SKIN);
+		data = (int8*)rwMalloc(sz, memHint(MEMDUR_EVENT, ID_SKIN));
 		stream->read8(data, sz);
 		skin->remapIndices = data;
 		skin->rleCount = (Skin::RLEcount*)(data + skin->numBones);
@@ -134,7 +134,7 @@ readSkin(Stream *stream, int32 len, void *object, int32 offset, int32)
 
 	stream->read8(header, 4);  // numBones, numUsedBones,
 	                          // numWeights, unused
-	Skin *skin = rwNewT(Skin, 1, MEMDUR_EVENT | ID_SKIN);
+	Skin *skin = rwNewT(Skin, 1, memHint(MEMDUR_EVENT, ID_SKIN));
 	*PLUGINOFFSET(Skin*, geometry, offset) = skin;
 
 	// numUsedBones and numWeights appear in/after 34003
@@ -262,7 +262,7 @@ readSkinLegacy(Stream *stream, int32 len, void *object, int32, int32)
 	int32 numVertices = stream->readI32();
 	assert(numVertices == geometry->numVertices);
 
-	Skin *skin = rwNewT(Skin, 1, MEMDUR_EVENT | ID_SKIN);
+	Skin *skin = rwNewT(Skin, 1, memHint(MEMDUR_EVENT, ID_SKIN));
 	*PLUGINOFFSET(Skin*, geometry, skinGlobals.geoOffset) = skin;
 	skin->init(numBones, numBones, numVertices);
 	skin->legacyType = 1;
@@ -396,7 +396,7 @@ Skin::init(int32 numBones, int32 numUsedBones, int32 numVertices)
 	uint32 size = this->numUsedBones +
 	              this->numBones*64 +
 	              numVertices*(16+4) + 0xF;
-	this->data = rwNewT(uint8, size, MEMDUR_EVENT | ID_SKIN);
+	this->data = rwNewT(uint8, size, memHint(MEMDUR_EVENT, ID_SKIN));
 	uint8 *p = this->data;
 
 	this->usedBones = nil;

@@ -274,7 +274,7 @@ Shader::create(const char **vsrc, const char **fsrc)
 		return nil;
 	}
 
-	Shader *sh = rwNewT(Shader, 1, MEMDUR_EVENT | ID_DRIVER);	 // or global?
+	Shader *sh = rwNewT(Shader, 1, memHint(MEMDUR_EVENT, ID_DRIVER));	 // or global?
 
 #ifdef xxxRW_GLES2
 	int numUniforms;
@@ -314,8 +314,8 @@ Shader::create(const char **vsrc, const char **fsrc)
 	// query uniform locations
 	sh->program = program;
 	sh->numUniforms = uniformRegistry.numUniforms;
-	sh->uniformLocations = rwNewT(GLint, uniformRegistry.numUniforms, MEMDUR_EVENT | ID_DRIVER);
-	sh->serialNums = rwNewT(uint32, uniformRegistry.numUniforms, MEMDUR_EVENT | ID_DRIVER);
+	sh->uniformLocations = rwNewT(GLint, uniformRegistry.numUniforms, memHint(MEMDUR_EVENT, ID_DRIVER));
+	sh->serialNums = rwNewT(uint32, uniformRegistry.numUniforms, memHint(MEMDUR_EVENT, ID_DRIVER));
 	for(i = 0; i < uniformRegistry.numUniforms; i++){
 		sh->uniformLocations[i] = glGetUniformLocation(program,
 			uniformRegistry.uniforms[i].name);

@@ -110,14 +110,14 @@ skinInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		header->numAttribs = a - tmpAttribs;
 		for(a = tmpAttribs; a != &tmpAttribs[header->numAttribs]; a++)
 			a->stride = stride;
-		header->attribDesc = rwNewT(AttribDesc, header->numAttribs, MEMDUR_EVENT | ID_GEOMETRY);
+		header->attribDesc = rwNewT(AttribDesc, header->numAttribs, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		memcpy(header->attribDesc, tmpAttribs,
 		       header->numAttribs*sizeof(AttribDesc));
 
 		//
 		// Allocate vertex buffer
 		//
-		header->vertexBuffer = rwNewT(uint8, header->totalNumVertex*stride, MEMDUR_EVENT | ID_GEOMETRY);
+		header->vertexBuffer = rwNewT(uint8, header->totalNumVertex*stride, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		assert(header->vbo == 0);
 		glGenBuffers(1, &header->vbo);
 	}

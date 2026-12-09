@@ -37,7 +37,7 @@ void
 registerPDSPipe(Pipeline *pipe)
 {
 	if(pdsGlobals.pipes == nil)
-		pdsGlobals.pipes = rwNewT(Pipeline*, pdsGlobals.maxPipes, MEMDUR_GLOBAL | ID_PDS);
+		pdsGlobals.pipes = rwNewT(Pipeline*, pdsGlobals.maxPipes, memHint(MEMDUR_GLOBAL, ID_PDS));
 	assert(pdsGlobals.numPipes < pdsGlobals.maxPipes);
 	pdsGlobals.pipes[pdsGlobals.numPipes++] = pipe;
 }

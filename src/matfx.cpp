@@ -108,7 +108,7 @@ MatFX::setEffects(Material *mat, uint32 type)
 
 	matfx = MatFX::get(mat);
 	if(matfx == nil){
-		matfx = rwNewT(MatFX, 1, MEMDUR_EVENT | ID_MATFX);
+		matfx = rwNewT(MatFX, 1, memHint(MEMDUR_EVENT, ID_MATFX));
 		memset(matfx, 0, sizeof(MatFX));
 		*PLUGINOFFSET(MatFX*, mat, matFXGlobals.materialOffset) = matfx;
 	}
@@ -377,7 +377,7 @@ copyMaterialMatFX(void *dst, void *src, int32 offset, int32)
 	MatFX *srcfx = *PLUGINOFFSET(MatFX*, src, offset);
 	if(srcfx == nil)
 		return dst;
-	MatFX *dstfx = rwNewT(MatFX, 1, MEMDUR_EVENT | ID_MATFX);
+	MatFX *dstfx = rwNewT(MatFX, 1, memHint(MEMDUR_EVENT, ID_MATFX));
 	*PLUGINOFFSET(MatFX*, dst, offset) = dstfx;
 	memcpy(dstfx, srcfx, sizeof(MatFX));
 	for(int i = 0; i < 2; i++)

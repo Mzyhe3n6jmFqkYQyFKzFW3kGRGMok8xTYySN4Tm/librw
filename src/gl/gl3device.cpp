@@ -1493,7 +1493,7 @@ makeVideoModeList(int displayIndex)
 
 	num = SDL_GetNumDisplayModes(displayIndex);
 	rwFree(glGlobals.modes);
-	glGlobals.modes = rwNewT(DisplayMode, num+1, ID_DRIVER | MEMDUR_EVENT);
+	glGlobals.modes = rwNewT(DisplayMode, num+1, memHint(MEMDUR_EVENT, ID_DRIVER));
 
 	SDL_GetCurrentDisplayMode(displayIndex, &glGlobals.modes[0].mode);
 	glGlobals.modes[0].flags = 0;
@@ -1651,7 +1651,7 @@ makeVideoModeList(SDL_DisplayID displayIndex, SDL_DisplayID *displays)
 	modes = SDL_GetFullscreenDisplayModes(displays[displayIndex], &num);
 
 	rwFree(glGlobals.modes);
-	glGlobals.modes = rwNewT(DisplayMode, num+(currentMode != NULL ? 1 : 0), ID_DRIVER | MEMDUR_EVENT);
+	glGlobals.modes = rwNewT(DisplayMode, num+(currentMode != NULL ? 1 : 0), memHint(MEMDUR_EVENT, ID_DRIVER));
 
 	if (currentMode) {
 		glGlobals.modes[0].mode = *currentMode;
@@ -1820,7 +1820,7 @@ makeVideoModeList(GLFWmonitor *monitor)
 
 	modes = glfwGetVideoModes(monitor, &num);
 	rwFree(glGlobals.modes);
-	glGlobals.modes = rwNewT(DisplayMode, num+1, ID_DRIVER | MEMDUR_EVENT);
+	glGlobals.modes = rwNewT(DisplayMode, num+1, memHint(MEMDUR_EVENT, ID_DRIVER));
 
 	glGlobals.modes[0].mode = *glfwGetVideoMode(monitor);
 	glGlobals.modes[0].flags = 0;

@@ -40,7 +40,7 @@ bool32 streamAppendFrames = 0;
 char *debugFile = nil;
 
 static Matrix identMat = {
-	{ 1.0f, 0.0f, 0.0f }, Matrix::IDENTITY|Matrix::TYPEORTHONORMAL,
+	{ 1.0f, 0.0f, 0.0f }, uint32(Matrix::IDENTITY) | uint32(Matrix::TYPEORTHONORMAL),
 	{ 0.0f, 1.0f, 0.0f }, 0,
 	{ 0.0f, 0.0f, 1.0f }, 0,
 	{ 0.0f, 0.0f, 0.0f }, 0
@@ -281,7 +281,7 @@ static Matrix::Tolerance matrixDefaultTolerance = { 0.01f, 0.01f, 0.01f };
 Matrix*
 Matrix::create(void)
 {
-	Matrix *m = (Matrix*)rwMalloc(sizeof(Matrix), MEMDUR_EVENT | ID_MATRIX);
+	Matrix *m = (Matrix*)rwMalloc(sizeof(Matrix), memHint(MEMDUR_EVENT, ID_MATRIX));
 	m->setIdentity();
 	return m;
 }

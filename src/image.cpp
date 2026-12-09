@@ -50,7 +50,7 @@ int32 imageModuleOffset;
 Image*
 Image::create(int32 width, int32 height, int32 depth)
 {
-	Image *img = (Image*)rwMalloc(sizeof(Image), MEMDUR_EVENT | ID_IMAGE);
+	Image *img = (Image*)rwMalloc(sizeof(Image), memHint(MEMDUR_EVENT, ID_IMAGE));
 	if(img == nil){
 		RWERROR((ERR_ALLOC, sizeof(Image)));
 		return nil;
@@ -80,12 +80,12 @@ Image::allocate(void)
 {
 	if(this->pixels == nil){
 		this->stride = this->width*this->bpp;
-		this->pixels = rwNewT(uint8, this->stride*this->height, MEMDUR_EVENT | ID_IMAGE);
+		this->pixels = rwNewT(uint8, this->stride*this->height, memHint(MEMDUR_EVENT, ID_IMAGE));
 		this->flags |= 1;
 	}
 	if(this->palette == nil){
 		if(this->depth == 4 || this->depth == 8)
-			this->palette = rwNewT(uint8, (1 << this->depth)*4, MEMDUR_EVENT | ID_IMAGE);
+			this->palette = rwNewT(uint8, (1 << this->depth)*4, memHint(MEMDUR_EVENT, ID_IMAGE));
 		this->flags |= 2;
 	}
 }
@@ -647,7 +647,7 @@ Image::convertTo32(void)
 		return;
 	}
 
-	newpixels = rwNewT(uint8, newstride*this->height, MEMDUR_EVENT | ID_IMAGE);
+	newpixels = rwNewT(uint8, newstride*this->height, memHint(MEMDUR_EVENT, ID_IMAGE));
 	uint8 *pixels32 = newpixels;
 	for(int y = 0; y < this->height; y++){
 		uint8 *line = pixels;
@@ -684,7 +684,7 @@ Image::palettize(int32 depth)
 	quant.makePalette(1<<depth, colors);
 
 	newstride = this->width;
-	newpixels = rwNewT(uint8, newstride*this->height, MEMDUR_EVENT | ID_IMAGE);
+	newpixels = rwNewT(uint8, newstride*this->height, memHint(MEMDUR_EVENT, ID_IMAGE));
 	// TODO: maybe do floyd-steinberg dithering?
 	quant.matchImage(newpixels, newstride, this);
 
@@ -711,7 +711,7 @@ Image::unpalettize(bool forceAlpha)
 
 	int32 ndepth = (forceAlpha || this->hasAlpha()) ? 32 : 24;
 	int32 nstride = this->width*ndepth/8;
-	uint8 *npixels = rwNewT(uint8, nstride*this->height, MEMDUR_EVENT | ID_IMAGE);
+	uint8 *npixels = rwNewT(uint8, nstride*this->height, memHint(MEMDUR_EVENT, ID_IMAGE));
 
 	uint8 *line = this->pixels;
 	uint8 *nline = npixels;
@@ -947,7 +947,7 @@ Image::getFilename(const char *name)
 		return nil;
 	}else
 		for(int i = 0; i < g->numSearchPaths; i++){
-			s = (char*)rwMalloc(strlen(p)+len, MEMDUR_EVENT | ID_IMAGE);
+			s = (char*)rwMalloc(strlen(p)+len, memHint(MEMDUR_EVENT, ID_IMAGE));
 			if(s == nil){
 				RWERROR((ERR_ALLOC, strlen(p)+len));
 				return nil;
@@ -996,7 +996,7 @@ Image::read(const char *imageName)
 	char *filename, *ext, *found;
 	Image *img;
 
-	filename = rwNewT(char, strlen(imageName) + 20, MEMDUR_FUNCTION | ID_IMAGE);
+	filename = rwNewT(char, strlen(imageName) + 20, memHint(MEMDUR_FUNCTION, ID_IMAGE));
 	strcpy(filename, imageName);
 	ext = filename + strlen(filename);
 	*ext++ = '.';
@@ -1114,7 +1114,7 @@ ColorQuant::Node*
 ColorQuant::createNode(int32 level)
 {
 	int i;
-	ColorQuant::Node *node = rwNewT(ColorQuant::Node, 1, MEMDUR_EVENT | ID_IMAGE);
+	ColorQuant::Node *node = rwNewT(ColorQuant::Node, 1, memHint(MEMDUR_EVENT, ID_IMAGE));
 	node->parent = nil;
 	for(i = 0; i < 16; i++)
 		node->children[i] = nil;

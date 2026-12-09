@@ -113,17 +113,17 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 		RWERROR((ERR_PLATFORM, platform));
 		return nil;
 	}
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	geometry->instData = header;
 	header->platform = PLATFORM_D3D8;
 
 	int32 size = stream->readI32();
-	uint8 *data = rwNewT(uint8, size, MEMDUR_FUNCTION | ID_GEOMETRY);
+	uint8 *data = rwNewT(uint8, size, memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	stream->read8(data, size);
 	uint8 *p = data;
 	header->serialNumber = *(uint16*)p; p += 2;
 	header->numMeshes = *(uint16*)p; p += 2;
-	header->inst = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	header->inst = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 
 	InstanceData *inst = header->inst;
 	for(uint32 i = 0; i < header->numMeshes; i++){
@@ -178,7 +178,7 @@ writeNativeData(Stream *stream, int32 len, void *object, int32, int32)
 	InstanceDataHeader *header = (InstanceDataHeader*)geometry->instData;
 
 	int32 size = 4 + geometry->meshHeader->numMeshes*0x2C;
-	uint8 *data = rwNewT(uint8, size, MEMDUR_FUNCTION | ID_GEOMETRY);
+	uint8 *data = rwNewT(uint8, size, memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	stream->writeI32(size);
 	uint8 *p = data;
 	*(uint16*)p = header->serialNumber; p += 2;
@@ -257,14 +257,14 @@ instance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	// TODO: allow for REINSTANCE
 	if(geo->instData)
 		return;
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	MeshHeader *meshh = geo->meshHeader;
 	geo->instData = header;
 	header->platform = PLATFORM_D3D8;
 
 	header->serialNumber = meshh->serialNum;
 	header->numMeshes = meshh->numMeshes;
-	header->inst = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	header->inst = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 
 	InstanceData *inst = header->inst;
 	Mesh *mesh = meshh->getMeshes();
@@ -481,7 +481,7 @@ readAsImage(Stream *stream, int32 width, int32 height, int32 depth, int32 format
 
 		// one allocation is enough, first level is largest
 		if(data == nil)
-			data = rwNewT(uint8, size, MEMDUR_FUNCTION | ID_IMAGE);
+			data = rwNewT(uint8, size, memHint(MEMDUR_FUNCTION, ID_IMAGE));
 		stream->read8(data, size);
 
 		if(ras){

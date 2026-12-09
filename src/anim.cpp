@@ -67,7 +67,7 @@ Animation::create(AnimInterpolatorInfo *interpInfo, int32 numFrames,
 	int32 sz = sizeof(Animation) +
 	           numFrames*interpInfo->animKeyFrameSize +
 	           interpInfo->customDataSize;
-	uint8 *data = (uint8*)rwMalloc(sz, MEMDUR_EVENT | ID_ANIMANIMATION);
+	uint8 *data = (uint8*)rwMalloc(sz, memHint(MEMDUR_EVENT, ID_ANIMANIMATION));
 	if(data == nil){
 		RWERROR((ERR_ALLOC, sz));
 		return nil;
@@ -194,7 +194,7 @@ AnimInterpolator::create(int32 numNodes, int32 maxFrameSize)
 	if(sizeof(void*) > 4)
 		realsz += 16;
 	sz = sizeof(AnimInterpolator) + numNodes*realsz;
-	interp = (AnimInterpolator*)rwMalloc(sz, MEMDUR_EVENT | ID_ANIMANIMATION);
+	interp = (AnimInterpolator*)rwMalloc(sz, memHint(MEMDUR_EVENT, ID_ANIMANIMATION));
 	if(interp == nil){
 		RWERROR((ERR_ALLOC, sz));
 		return nil;

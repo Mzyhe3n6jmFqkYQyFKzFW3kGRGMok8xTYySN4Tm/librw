@@ -17,7 +17,7 @@ namespace rw {
 
 UserDataGlobals userDataGlobals;
 
-#define udMalloc(sz) rwMalloc(sz, MEMDUR_EVENT | ID_USERDATA)
+#define udMalloc(sz) rwMalloc(sz, memHint(MEMDUR_EVENT, ID_USERDATA))
 
 void
 UserDataArray::setString(int32 n, const char *s)

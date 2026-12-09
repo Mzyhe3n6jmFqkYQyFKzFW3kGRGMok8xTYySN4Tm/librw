@@ -27,7 +27,7 @@ static SurfaceProperties defaultSurfaceProps = { 1.0f, 1.0f, 1.0f };
 Geometry*
 Geometry::create(int32 numVerts, int32 numTris, uint32 flags)
 {
-	Geometry *geo = (Geometry*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_GEOMETRY);
+	Geometry *geo = (Geometry*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	if(geo == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;
@@ -55,7 +55,7 @@ Geometry::create(int32 numVerts, int32 numTris, uint32 flags)
 			sz += geo->numVertices*sizeof(RGBA);
 		sz += geo->numTexCoordSets*geo->numVertices*sizeof(TexCoords);
 
-		uint8 *data = (uint8*)rwNew(sz, MEMDUR_EVENT | ID_GEOMETRY);
+		uint8 *data = (uint8*)rwNew(sz, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		geo->triangles = (Triangle*)data;
 		data += geo->numTriangles*sizeof(Triangle);
 		if(geo->flags & PRELIT && geo->numVertices){
@@ -311,7 +311,7 @@ Geometry::addMorphTargets(int32 n)
 	// Memory layout: MorphTarget[n]; (vertices and normals)[n]
 	MorphTarget *mts;
 	if(this->numMorphTargets){
-		mts = (MorphTarget*)rwResize(this->morphTargets, n*sz, MEMDUR_EVENT | ID_GEOMETRY);
+		mts = (MorphTarget*)rwResize(this->morphTargets, n*sz, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		this->morphTargets = mts;
 		// Since we now have more morph targets than before, move the vertex data up
 		uint8 *src = (uint8*)mts + sz*this->numMorphTargets;
@@ -320,7 +320,7 @@ Geometry::addMorphTargets(int32 n)
 		while(len--)
 			*--dst = *--src;
 	}else{
-		mts = (MorphTarget*)rwNew(n*sz, MEMDUR_EVENT | ID_GEOMETRY);
+		mts = (MorphTarget*)rwNew(n*sz, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		this->morphTargets = mts;
 	}
 
@@ -381,7 +381,7 @@ Geometry::allocateData(void)
 		sz += this->numVertices*sizeof(RGBA);
 	sz += this->numTexCoordSets*this->numVertices*sizeof(TexCoords);
 
-	uint8 *data = (uint8*)rwNew(sz, MEMDUR_EVENT | ID_GEOMETRY);
+	uint8 *data = (uint8*)rwNew(sz, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	this->triangles = (Triangle*)data;
 	data += this->numTriangles*sizeof(Triangle);
 	for(int32 i = 0; i < this->numTriangles; i++)
@@ -402,7 +402,7 @@ Geometry::allocateData(void)
 		sz += this->numVertices*sizeof(V3d);
 
 	MorphTarget *mt = (MorphTarget*)rwResize(this->morphTargets,
-		sz*this->numMorphTargets, MEMDUR_EVENT | ID_GEOMETRY);
+		sz*this->numMorphTargets, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	this->morphTargets = mt;
 	V3d *vdata = (V3d*)&mt[this->numMorphTargets];
 	for(int32 i = 0; i < this->numMorphTargets; i++){
@@ -526,7 +526,7 @@ Geometry::buildMeshes(void)
 	int32 numMeshes = this->matList.numMaterials;
 	if((this->flags & Geometry::TRISTRIP) == 0){
 		int32 *numIndices = rwNewT(int32, numMeshes,
-			MEMDUR_FUNCTION | ID_GEOMETRY);
+			memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 		memset(numIndices, 0, numMeshes*sizeof(int32));
 
 		// count indices per mesh
@@ -578,7 +578,7 @@ Geometry::correctTristripWinding(void)
 	newhead->flags = header->flags;
 	/* get a temporary working buffer */
 	uint16 *indices = rwNewT(uint16, header->totalIndices*2,
-		MEMDUR_FUNCTION | ID_GEOMETRY);
+		memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 
 	Mesh *mesh = header->getMeshes();
 	Mesh *newmesh = newhead->getMeshes();
@@ -632,9 +632,9 @@ Geometry::removeUnusedMaterials(void)
 			return;
 
 	int32 *map = rwNewT(int32, this->matList.numMaterials,
-		MEMDUR_FUNCTION | ID_GEOMETRY);
+		memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	Material **materials = rwNewT(Material*,this->matList.numMaterials,
-		MEMDUR_EVENT | ID_MATERIAL);
+		memHint(MEMDUR_EVENT, ID_MATERIAL));
 	int32 numMaterials = 0;
 	/* Build new material list and map */
 	for(uint32 i = 0; i < mh->numMeshes; i++){
@@ -740,9 +740,9 @@ MaterialList::appendMaterial(Material *mat)
 		space = this->space + 20;
 		if(this->materials)
 			ml = rwReallocT(Material*, this->materials, space,
-						MEMDUR_EVENT | ID_MATERIAL);
+						memHint(MEMDUR_EVENT, ID_MATERIAL));
 		else
-			ml = rwMallocT(Material*, space, MEMDUR_EVENT | ID_MATERIAL);
+			ml = rwMallocT(Material*, space, memHint(MEMDUR_EVENT, ID_MATERIAL));
 		if(ml == nil)
 			return -1;
 		this->space = space;
@@ -775,12 +775,12 @@ MaterialList::streamRead(Stream *stream, MaterialList *matlist)
 	numMat = stream->readI32();
 	if(numMat == 0)
 		return matlist;
-	matlist->materials = rwMallocT(Material*,numMat, MEMDUR_EVENT | ID_MATERIAL);
+	matlist->materials = rwMallocT(Material*,numMat, memHint(MEMDUR_EVENT, ID_MATERIAL));
 	if(matlist->materials == nil)
 		goto fail;
 	matlist->space = numMat;
 
-	indices = (int32*)rwMalloc(numMat*4, MEMDUR_FUNCTION | ID_MATERIAL);
+	indices = (int32*)rwMalloc(numMat*4, memHint(MEMDUR_FUNCTION, ID_MATERIAL));
 	stream->read32(indices, numMat*4);
 
 	Material *m;
@@ -857,7 +857,7 @@ MaterialList::streamGetSize(void)
 Material*
 Material::create(void)
 {
-	Material *mat = (Material*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_MATERIAL);
+	Material *mat = (Material*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_MATERIAL));
 	if(mat == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;

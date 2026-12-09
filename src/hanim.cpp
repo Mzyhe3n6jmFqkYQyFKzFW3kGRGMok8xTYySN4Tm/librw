@@ -30,7 +30,7 @@ HAnimHierarchy*
 HAnimHierarchy::create(int32 numNodes, int32 *nodeFlags, int32 *nodeIDs,
                        int32 flags, int32 maxKeySize)
 {
-	HAnimHierarchy *hier = (HAnimHierarchy*)rwMalloc(sizeof(*hier), MEMDUR_EVENT | ID_HANIM);
+	HAnimHierarchy *hier = (HAnimHierarchy*)rwMalloc(sizeof(*hier), memHint(MEMDUR_EVENT, ID_HANIM));
 	if(hier == nil){
 		RWERROR((ERR_ALLOC, sizeof(*hier)));
 		return nil;
@@ -45,11 +45,11 @@ HAnimHierarchy::create(int32 numNodes, int32 *nodeFlags, int32 *nodeIDs,
 		hier->matrices = nil;
 		hier->matricesUnaligned = nil;
 	}else{
-		hier->matricesUnaligned = rwNew(hier->numNodes*64 + 0xF, MEMDUR_EVENT | ID_HANIM);
+		hier->matricesUnaligned = rwNew(hier->numNodes*64 + 0xF, memHint(MEMDUR_EVENT, ID_HANIM));
 		hier->matrices =
 		  (Matrix*)(((uintptr)hier->matricesUnaligned + 0xF) & ~0xF);
 	}
-	hier->nodeInfo = rwNewT(HAnimNodeInfo, hier->numNodes, MEMDUR_EVENT | ID_HANIM);
+	hier->nodeInfo = rwNewT(HAnimNodeInfo, hier->numNodes, memHint(MEMDUR_EVENT, ID_HANIM));
 	for(int32 i = 0; i < hier->numNodes; i++){
 		if(nodeIDs)
 			hier->nodeInfo[i].id = nodeIDs[i];
@@ -263,9 +263,9 @@ readHAnim(Stream *stream, int32, void *object, int32 offset, int32)
 		// Sizes are fucked for 64 bit pointers but
 		// AnimInterpolator::create() will take care of that
 		int32 *nodeFlags = rwNewT(int32, numNodes,
-			MEMDUR_FUNCTION | ID_HANIM);
+			memHint(MEMDUR_FUNCTION, ID_HANIM));
 		int32 *nodeIDs = rwNewT(int32, numNodes,
-			MEMDUR_FUNCTION | ID_HANIM);
+			memHint(MEMDUR_FUNCTION, ID_HANIM));
 		for(int32 i = 0; i < numNodes; i++){
 			nodeIDs[i] = stream->readI32();
 			stream->readI32();	// index...unused
@@ -373,7 +373,7 @@ assert(t >= in1->time && t <= in2->time);
 static void*
 hanimOpen(void *object, int32 offset, int32 size)
 {
-	AnimInterpolatorInfo *info = rwNewT(AnimInterpolatorInfo, 1, MEMDUR_GLOBAL | ID_HANIM);
+	AnimInterpolatorInfo *info = rwNewT(AnimInterpolatorInfo, 1, memHint(MEMDUR_GLOBAL, ID_HANIM));
 	info->id = 1;
 	info->interpKeyFrameSize = sizeof(HAnimInterpFrame);
 	info->animKeyFrameSize = sizeof(HAnimKeyFrame);

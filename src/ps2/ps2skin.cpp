@@ -87,7 +87,7 @@ readNativeSkin(Stream *stream, int32, void *object, int32 offset)
 		return nil;
 	}
 	stream->read8(header, 4);
-	Skin *skin = rwNewT(Skin, 1, MEMDUR_EVENT | ID_SKIN);
+	Skin *skin = rwNewT(Skin, 1, memHint(MEMDUR_EVENT, ID_SKIN));
 	*PLUGINOFFSET(Skin*, geometry, offset) = skin;
 
 	// numUsedBones and numWeights appear in/after 34003

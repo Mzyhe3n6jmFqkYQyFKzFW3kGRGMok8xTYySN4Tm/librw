@@ -21,7 +21,7 @@ PluginList World::s_plglist(sizeof(World));
 World*
 World::create(BBox *bbox)
 {
-	World *world = (World*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_WORLD);
+	World *world = (World*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_WORLD));
 	if(world == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;

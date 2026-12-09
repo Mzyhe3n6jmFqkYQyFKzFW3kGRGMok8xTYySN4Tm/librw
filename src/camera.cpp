@@ -277,7 +277,7 @@ worldCameraSync(ObjectWithFrame *obj)
 Camera*
 Camera::create(void)
 {
-	Camera *cam = (Camera*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_CAMERA);
+	Camera *cam = (Camera*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_CAMERA));
 	if(cam == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;

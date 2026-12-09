@@ -453,7 +453,7 @@ makeMesh(StripMesh *sm, Mesh *m)
 	StripNode *n;
 
 	/* three indices + two for stitch per triangle must be enough */
-	m->indices = rwNewT(uint16, sm->numNodes*5, MEMDUR_FUNCTION | ID_GEOMETRY);
+	m->indices = rwNewT(uint16, sm->numNodes*5, memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	memset(m->indices, 0xFF, sm->numNodes*5*sizeof(uint16));
 
 	even = 1;
@@ -572,7 +572,7 @@ Geometry::buildTristrips(void)
 
 	this->allocateMeshes(matList.numMaterials, 0, 1);
 
-	smesh.nodes = rwNewT(StripNode, this->numTriangles, MEMDUR_FUNCTION | ID_GEOMETRY);
+	smesh.nodes = rwNewT(StripNode, this->numTriangles, memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	ms = this->meshHeader->getMeshes();
 	for(int32 i = 0; i < this->matList.numMaterials; i++){
 		smesh.loneNodes.init();
@@ -629,7 +629,7 @@ verifyMesh(Geometry *geo)
 	Triangle *t;
 	uint8 *seen;
 
-	seen = rwNewT(uint8, geo->numTriangles, MEMDUR_FUNCTION | ID_GEOMETRY);
+	seen = rwNewT(uint8, geo->numTriangles, memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	memset(seen, 0, geo->numTriangles);
 
 	mesh = geo->meshHeader->getMeshes();

@@ -28,7 +28,7 @@ Frame::registerModule(void)
 Frame*
 Frame::create(void)
 {
-	Frame *f = (Frame*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_FRAMELIST);
+	Frame *f = (Frame*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_FRAMELIST));
 	if(f == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;
@@ -381,7 +381,7 @@ FrameList_::streamRead(Stream *stream)
 		return nil;
 	}
 	this->numFrames = stream->readI32();
-	this->frames = (Frame**)rwMalloc(this->numFrames*sizeof(Frame*), MEMDUR_EVENT | ID_FRAMELIST);
+	this->frames = (Frame**)rwMalloc(this->numFrames*sizeof(Frame*), memHint(MEMDUR_EVENT, ID_FRAMELIST));
 	if(this->frames == nil){
 		RWERROR((ERR_ALLOC, this->numFrames*sizeof(Frame*)));
 		return nil;

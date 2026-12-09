@@ -32,7 +32,7 @@ worldLightSync(ObjectWithFrame *obj)
 Light*
 Light::create(int32 type)
 {
-	Light *light = (Light*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_LIGHT);
+	Light *light = (Light*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_LIGHT));
 	if(light == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;

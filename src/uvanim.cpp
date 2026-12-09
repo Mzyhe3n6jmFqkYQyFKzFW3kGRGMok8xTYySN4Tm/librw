@@ -33,7 +33,7 @@ UVAnimDictionary *currentUVAnimDictionary;
 UVAnimDictionary*
 UVAnimDictionary::create(void)
 {
-	UVAnimDictionary *dict = (UVAnimDictionary*)rwMalloc(sizeof(UVAnimDictionary), MEMDUR_EVENT | ID_UVANIMATION);
+	UVAnimDictionary *dict = (UVAnimDictionary*)rwMalloc(sizeof(UVAnimDictionary), memHint(MEMDUR_EVENT, ID_UVANIMATION));
 	if(dict == nil){
 		RWERROR((ERR_ALLOC, sizeof(UVAnimDictionary)));
 		return nil;
@@ -57,7 +57,7 @@ UVAnimDictionary::destroy(void)
 void
 UVAnimDictionary::add(Animation *anim)
 {
-	UVAnimDictEntry *de = rwNewT(UVAnimDictEntry, 1, MEMDUR_EVENT | ID_UVANIMDICT);
+	UVAnimDictEntry *de = rwNewT(UVAnimDictEntry, 1, memHint(MEMDUR_EVENT, ID_UVANIMDICT));
 	de->anim = anim;
 	this->animations.append(&de->inDict);
 }
@@ -257,7 +257,7 @@ registerUVAnimInterpolator(void)
 	// TODO: implement this fully
 
 	// Linear
-	AnimInterpolatorInfo *info = rwNewT(AnimInterpolatorInfo, 1, MEMDUR_GLOBAL | ID_UVANIMATION);
+	AnimInterpolatorInfo *info = rwNewT(AnimInterpolatorInfo, 1, memHint(MEMDUR_GLOBAL, ID_UVANIMATION));
 	info->id = 0x1C0;
 	info->interpKeyFrameSize = sizeof(UVAnimInterpFrame);
 	info->animKeyFrameSize = sizeof(UVAnimKeyFrame);
@@ -273,7 +273,7 @@ registerUVAnimInterpolator(void)
 	AnimInterpolatorInfo::registerInterp(info);
 
 	// Param
-	info = rwNewT(AnimInterpolatorInfo, 1, MEMDUR_GLOBAL | ID_UVANIMATION);
+	info = rwNewT(AnimInterpolatorInfo, 1, memHint(MEMDUR_GLOBAL, ID_UVANIMATION));
 	info->id = 0x1C1;
 	info->interpKeyFrameSize = sizeof(UVAnimInterpFrame);
 	info->animKeyFrameSize = sizeof(UVAnimKeyFrame);

@@ -110,7 +110,7 @@ bool32 Texture::getAutoMipmapping(void) { return TEXTUREGLOBAL(autoMipmapping); 
 TexDictionary*
 TexDictionary::create(void)
 {
-	TexDictionary *dict = (TexDictionary*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_TEXDICTIONARY);
+	TexDictionary *dict = (TexDictionary*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_TEXDICTIONARY));
 	if(dict == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;
@@ -266,7 +266,7 @@ Texture *(*Texture::readCB)(const char *name, const char *mask) = defaultReadCB;
 Texture*
 Texture::create(Raster *raster)
 {
-	Texture *tex = (Texture*)rwMalloc(s_plglist.size, MEMDUR_EVENT | ID_TEXTURE);
+	Texture *tex = (Texture*)rwMalloc(s_plglist.size, memHint(MEMDUR_EVENT, ID_TEXTURE));
 	if(tex == nil){
 		RWERROR((ERR_ALLOC, s_plglist.size));
 		return nil;

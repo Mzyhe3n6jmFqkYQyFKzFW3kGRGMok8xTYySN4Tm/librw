@@ -136,7 +136,7 @@ createIndexBuffer(uint32 length, bool dynamic)
 	}
 	return ibuf;
 #else
-	return rwNewT(uint8, length, MEMDUR_EVENT | ID_DRIVER);
+	return rwNewT(uint8, length, memHint(MEMDUR_EVENT, ID_DRIVER));
 #endif
 }
 
@@ -204,7 +204,7 @@ createVertexBuffer(uint32 length, uint32 fvf, bool dynamic)
 	return vbuf;
 #else
 	(void)fvf;
-	return rwNewT(uint8, length, MEMDUR_EVENT | ID_DRIVER);
+	return rwNewT(uint8, length, memHint(MEMDUR_EVENT, ID_DRIVER));
 #endif
 }
 
@@ -278,7 +278,7 @@ createTexture(int32 width, int32 height, int32 numlevels, uint32 usage, uint32 f
 		if(h == 0) h = 1;
 	}
 	uint8 *data = (uint8*)rwNew(sizeof(RasterLevels)+sizeof(RasterLevels::Level)*(numlevels-1)+size,
-		MEMDUR_EVENT | ID_DRIVER);
+		memHint(MEMDUR_EVENT, ID_DRIVER));
 	RasterLevels *levels = (RasterLevels*)data;
 	data += sizeof(RasterLevels)+sizeof(RasterLevels::Level)*(numlevels-1);
 	levels->numlevels = numlevels;
@@ -467,7 +467,7 @@ rasterCreateTexture(Raster *raster)
 	D3dRaster *natras = GETD3DRASTEREXT(raster);
 
 	if(natras->format == D3DFMT_P8)
-		natras->palette = (uint8*)rwNew(4*256, MEMDUR_EVENT | ID_DRIVER);
+		natras->palette = (uint8*)rwNew(4*256, memHint(MEMDUR_EVENT, ID_DRIVER));
 	if(natras->autogenMipmap)
 		levels = 0;
 	else if(raster->format & Raster::MIPMAP)

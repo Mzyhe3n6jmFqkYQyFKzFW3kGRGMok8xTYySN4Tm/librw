@@ -340,7 +340,7 @@ allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 		for(i = 0; i < natras->numLevels; i++)
 			size += getLevelSize(raster, i);
 		uint8 *data = (uint8*)rwNew(sizeof(RasterLevels)+sizeof(RasterLevels::Level)*(natras->numLevels-1)+size,
-			MEMDUR_EVENT | ID_DRIVER);
+			memHint(MEMDUR_EVENT, ID_DRIVER));
 		RasterLevels *levels = (RasterLevels*)data;
 		data += sizeof(RasterLevels)+sizeof(RasterLevels::Level)*(natras->numLevels-1);
 		levels->numlevels = natras->numLevels;
@@ -459,7 +459,7 @@ rasterLock(Raster *raster, int32 level, int32 lockMode)
 		}
 
 		allocSz = getLevelSize(raster, level);
-		px = (uint8*)rwMalloc(allocSz, MEMDUR_EVENT | ID_DRIVER);
+		px = (uint8*)rwMalloc(allocSz, memHint(MEMDUR_EVENT, ID_DRIVER));
 		assert(raster->pixels == nil);
 		raster->pixels = px;
 
@@ -505,7 +505,7 @@ assert(natras->format == GL_RGBA);
 		raster->stride = raster->width*natras->bpp;
 		assert(natras->bpp == 3);
 		allocSz = raster->height*raster->stride;
-		px = (uint8*)rwMalloc(allocSz, MEMDUR_EVENT | ID_DRIVER);
+		px = (uint8*)rwMalloc(allocSz, memHint(MEMDUR_EVENT, ID_DRIVER));
 		assert(raster->pixels == nil);
 		raster->pixels = px;
 		glReadBuffer(GL_BACK);

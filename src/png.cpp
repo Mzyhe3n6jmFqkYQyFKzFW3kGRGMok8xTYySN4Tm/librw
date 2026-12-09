@@ -109,7 +109,7 @@ int depth = image->depth;
 			lodepng_palette_add(&state.info_png.color, col[0], col[1], col[2], col[3]);
 			lodepng_palette_add(&state.info_raw, col[0], col[1], col[2], col[3]);
 		}
-		pixels = rwNewT(uint8, image->width/2*image->height, ID_IMAGE | MEMDUR_FUNCTION);
+		pixels = rwNewT(uint8, image->width/2*image->height, memHint(MEMDUR_FUNCTION, ID_IMAGE));
 		compressPal4_BE(pixels, image->width/2, image->pixels, image->width, image->width, image->height);
 		break;
 	case 8:

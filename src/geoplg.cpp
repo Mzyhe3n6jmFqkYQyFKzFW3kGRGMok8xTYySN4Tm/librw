@@ -43,11 +43,11 @@ Geometry::allocateMeshes(int32 numMeshes, uint32 numIndices, bool32 noIndices)
 		sz += numIndices*sizeof(uint16);
 	if(this->meshHeader){
 		oldNumMeshes = this->meshHeader->numMeshes;
-		mh = (MeshHeader*)rwResize(this->meshHeader, sz, MEMDUR_EVENT | ID_GEOMETRY);
+		mh = (MeshHeader*)rwResize(this->meshHeader, sz, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		this->meshHeader = mh;
 	}else{
 		oldNumMeshes = 0;
-		mh = (MeshHeader*)rwNew(sz, MEMDUR_EVENT | ID_GEOMETRY);
+		mh = (MeshHeader*)rwNew(sz, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		mh->flags = 0;
 		this->meshHeader = mh;
 	}

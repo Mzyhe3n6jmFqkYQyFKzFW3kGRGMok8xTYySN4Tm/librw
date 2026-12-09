@@ -93,19 +93,19 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 		RWERROR((ERR_PLATFORM, platform));
 		return nil;
 	}
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	geometry->instData = header;
 	header->platform = PLATFORM_PS2;
 	assert(geometry->meshHeader != nil);
 	header->numMeshes = geometry->meshHeader->numMeshes;
-	header->instanceMeshes = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	header->instanceMeshes = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	Mesh *m = geometry->meshHeader->getMeshes();
 	for(uint32 i = 0; i < header->numMeshes; i++){
 		InstanceData *instance = &header->instanceMeshes[i];
 		uint32 buf[2];
 		stream->read32(buf, 8);
 		instance->dataSize = buf[0];
-		instance->dataRaw = rwNewT(uint8, instance->dataSize+0x7F, MEMDUR_EVENT | ID_GEOMETRY);
+		instance->dataRaw = rwNewT(uint8, instance->dataSize+0x7F, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		instance->data = ALIGNPTR(instance->dataRaw, 0x80);
 #ifdef RW_PS2
 		uint32 a = (uint32)instance->data;
@@ -643,7 +643,7 @@ MatPipeline::instance(Geometry *g, InstanceData *inst, Mesh *m)
 	inst->dataSize = (im.size+im.size2)<<4;
 	// TODO: do this properly, just a test right now
 	inst->dataSize += 0x7F;
-	inst->dataRaw = rwNewT(uint8, inst->dataSize, MEMDUR_EVENT | ID_GEOMETRY);
+	inst->dataRaw = rwNewT(uint8, inst->dataSize, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	inst->data = ALIGNPTR(inst->dataRaw, 0x80);
 
 	/* make array of addresses of broken out sections */
@@ -766,7 +766,7 @@ MatPipeline::collectData(Geometry *g, InstanceData *inst, Mesh *m, uint8 *data[]
 	PipeAttribute *a;
 	InstMeshInfo im = getInstMeshInfo(this, g, m);
 
-	uint8 *raw = rwNewT(uint8, im.vertexSize*m->numIndices, MEMDUR_EVENT | ID_GEOMETRY);
+	uint8 *raw = rwNewT(uint8, im.vertexSize*m->numIndices, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	uint8 *dp = raw;
 	for(uint i = 0; i < nelem(this->attribs); i++)
 		if((a = this->attribs[i])) {
@@ -818,12 +818,12 @@ objInstance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	// TODO: allow for REINSTANCE
 	if(geo->instData)
 		return;
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	geo->instData = header;
 	header->platform = PLATFORM_PS2;
 	assert(geo->meshHeader != nil);
 	header->numMeshes = geo->meshHeader->numMeshes;
-	header->instanceMeshes = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	header->instanceMeshes = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	for(uint32 i = 0; i < header->numMeshes; i++){
 		Mesh *mesh = &geo->meshHeader->getMeshes()[i];
 		InstanceData *instance = &header->instanceMeshes[i];
@@ -886,7 +886,7 @@ objUninstance(rw::ObjPipeline *rwpipe, Atomic *atomic)
 	geo->allocateData();
 	geo->allocateMeshes(geo->meshHeader->numMeshes, geo->meshHeader->totalIndices, 0);
 	uint32 *flags = rwNewT(uint32, geo->numVertices,
-		MEMDUR_FUNCTION | ID_GEOMETRY);
+		memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	memset(flags, 0, 4*geo->numVertices);
 	memset(geo->meshHeader->getMeshes()->indices, 0, 2*geo->meshHeader->totalIndices);
 	for(uint32 i = 0; i < header->numMeshes; i++){
@@ -1234,7 +1234,7 @@ allocateADC(Geometry *geo)
 	adc->adcFormatted = 1;
 	adc->numBits = geo->meshHeader->totalIndices;
 	int32 size = adc->numBits+3 & ~3;
-	adc->adcBits = rwNewT(int8, size, MEMDUR_EVENT | ID_ADC);
+	adc->adcBits = rwNewT(int8, size, memHint(MEMDUR_EVENT, ID_ADC));
 	memset(adc->adcBits, 0, size);
 }
 
@@ -1256,7 +1256,7 @@ copyADC(void *dst, void *src, int32 offset, int32)
 		return dst;
 	dstadc->numBits = srcadc->numBits;
 	int32 size = dstadc->numBits+3 & ~3;
-	dstadc->adcBits = rwNewT(int8, size, MEMDUR_EVENT | ID_ADC);
+	dstadc->adcBits = rwNewT(int8, size, memHint(MEMDUR_EVENT, ID_ADC));
 	memcpy(dstadc->adcBits, srcadc->adcBits, size);
 	return dst;
 }
@@ -1286,7 +1286,7 @@ readADC(Stream *stream, int32, void *object, int32 offset, int32)
 		return stream;
 	}
 	int32 size = adc->numBits+3 & ~3;
-	adc->adcBits = rwNewT(int8, size, MEMDUR_EVENT | ID_ADC);
+	adc->adcBits = rwNewT(int8, size, memHint(MEMDUR_EVENT, ID_ADC));
 	stream->read8(adc->adcBits, size);
 	return stream;
 }

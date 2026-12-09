@@ -50,7 +50,7 @@ destroyNativeData(void *object, int32, int32)
 static InstanceDataHeader*
 instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 {
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	MeshHeader *meshh = geo->meshHeader;
 	geo->instData = header;
 	header->platform = PLATFORM_GL3;
@@ -60,9 +60,9 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	header->primType = meshh->flags == 1 ? GL_TRIANGLE_STRIP : GL_TRIANGLES;
 	header->totalNumVertex = geo->numVertices;
 	header->totalNumIndex = meshh->totalIndices;
-	header->inst = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	header->inst = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 
-	header->indexBuffer = rwNewT(uint16, header->totalNumIndex, MEMDUR_EVENT | ID_GEOMETRY);
+	header->indexBuffer = rwNewT(uint16, header->totalNumIndex, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	InstanceData *inst = header->inst;
 	Mesh *mesh = meshh->getMeshes();
 	uint32 offset = 0;
@@ -231,14 +231,14 @@ defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
 		header->numAttribs = a - tmpAttribs;
 		for(a = tmpAttribs; a != &tmpAttribs[header->numAttribs]; a++)
 			a->stride = stride;
-		header->attribDesc = rwNewT(AttribDesc, header->numAttribs, MEMDUR_EVENT | ID_GEOMETRY);
+		header->attribDesc = rwNewT(AttribDesc, header->numAttribs, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		memcpy(header->attribDesc, tmpAttribs,
 		       header->numAttribs*sizeof(AttribDesc));
 
 		//
 		// Allocate vertex buffer
 		//
-		header->vertexBuffer = rwNewT(uint8, header->totalNumVertex*stride, MEMDUR_EVENT | ID_GEOMETRY);
+		header->vertexBuffer = rwNewT(uint8, header->totalNumVertex*stride, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 		assert(header->vbo == 0);
 		glGenBuffers(1, &header->vbo);
 	}

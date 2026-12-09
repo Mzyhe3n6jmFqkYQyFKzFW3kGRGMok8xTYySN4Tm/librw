@@ -81,7 +81,7 @@ createVertexDeclaration(VertexElement *elements)
 	VertexElement *e = (VertexElement*)elements;
 	while(e[n++].stream != 0xFF)
 		;
-	e = rwNewT(VertexElement, n, MEMDUR_EVENT | ID_DRIVER);
+	e = rwNewT(VertexElement, n, memHint(MEMDUR_EVENT, ID_DRIVER));
 	memcpy(e, elements, n*sizeof(VertexElement));
 	return e;
 #endif
@@ -161,12 +161,12 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 		RWERROR((ERR_PLATFORM, platform));
 		return nil;
 	}
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	geometry->instData = header;
 	header->platform = PLATFORM_D3D9;
 
 	int32 size = stream->readI32();
-	uint8 *data = rwNewT(uint8, size, MEMDUR_FUNCTION | ID_GEOMETRY);
+	uint8 *data = rwNewT(uint8, size, memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	stream->read8(data, size);
 	uint8 *p = data;
 	header->serialNumber = *(uint32*)p; p += 4;
@@ -178,7 +178,7 @@ readNativeData(Stream *stream, int32, void *object, int32, int32)
 	header->vertexDeclaration = nil; p += 4;
 	header->totalNumIndex = *(uint32*)p; p += 4;
 	header->totalNumVertex = *(uint32*)p; p += 4;
-	header->inst = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	header->inst = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 
 	InstanceData *inst = header->inst;
 	for(uint32 i = 0; i < header->numMeshes; i++){
@@ -251,7 +251,7 @@ writeNativeData(Stream *stream, int32 len, void *object, int32, int32)
 	stream->writeU32(PLATFORM_D3D9);
 	InstanceDataHeader *header = (InstanceDataHeader*)geometry->instData;
 	int32 size = 64 + geometry->meshHeader->numMeshes*36;
-	uint8 *data = rwNewT(uint8, size, MEMDUR_FUNCTION | ID_GEOMETRY);
+	uint8 *data = rwNewT(uint8, size, memHint(MEMDUR_FUNCTION, ID_GEOMETRY));
 	stream->writeI32(size);
 
 	uint8 *p = data;
@@ -344,7 +344,7 @@ registerNativeDataPlugin(void)
 static InstanceDataHeader*
 instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 {
-	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, MEMDUR_EVENT | ID_GEOMETRY);
+	InstanceDataHeader *header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 	MeshHeader *meshh = geo->meshHeader;
 	header->platform = PLATFORM_D3D9;
 
@@ -355,7 +355,7 @@ instanceMesh(rw::ObjPipeline *rwpipe, Geometry *geo)
 	header->vertexDeclaration = nil;
 	header->totalNumVertex = geo->numVertices;
 	header->totalNumIndex = meshh->totalIndices;
-	header->inst = rwNewT(InstanceData, header->numMeshes, MEMDUR_EVENT | ID_GEOMETRY);
+	header->inst = rwNewT(InstanceData, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
 
 	header->indexBuffer = createIndexBuffer(header->totalNumIndex*2, false);
 

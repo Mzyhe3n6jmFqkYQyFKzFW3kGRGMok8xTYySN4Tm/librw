@@ -110,6 +110,16 @@ enum MemHint
 	MEMDUR_GLOBAL = 0x40000
 };
 
+// An allocation hint is a lifetime and a plugin id at once, and the two live in
+// different enumerations. C++26 no longer lets the built-in `|` combine two
+// enumeration types (AppleClang refuses it outright), so the combination is
+// named here instead of being cast at every allocation.
+static inline uint32
+memHint(MemHint lifetime, PluginID id)
+{
+	return uint32(lifetime) | uint32(id);
+}
+
 struct MemoryFunctions
 {
 	void *(*rwmalloc)(size_t sz, uint32 hint);

@@ -1026,7 +1026,7 @@ setViewport(Raster *fb)
 void
 addVidmemRaster(Raster *raster)
 {
-	VidmemRaster *vmr = rwNewT(VidmemRaster, 1, ID_DRIVER | MEMDUR_EVENT);
+	VidmemRaster *vmr = rwNewT(VidmemRaster, 1, memHint(MEMDUR_EVENT, ID_DRIVER));
 	vmr->raster = raster;
 	vmr->next = vidmemRasters;
 	vidmemRasters = vmr;
@@ -1123,7 +1123,7 @@ recreateVidmemRasters(void)
 void
 addDynamicVB(uint32 length, uint32 fvf, IDirect3DVertexBuffer9 **buf)
 {
-	DynamicVB *dvb = rwNewT(DynamicVB, 1, ID_DRIVER | MEMDUR_EVENT);
+	DynamicVB *dvb = rwNewT(DynamicVB, 1, memHint(MEMDUR_EVENT, ID_DRIVER));
 	dvb->length = length;
 	dvb->fvf = fvf;
 	dvb->buf = buf;
@@ -1173,7 +1173,7 @@ recreateDynamicVBs(void)
 void
 addDynamicIB(uint32 length, IDirect3DIndexBuffer9 **buf)
 {
-	DynamicIB *ivb = rwNewT(DynamicIB, 1, ID_DRIVER | MEMDUR_EVENT);
+	DynamicIB *ivb = rwNewT(DynamicIB, 1, memHint(MEMDUR_EVENT, ID_DRIVER));
 	ivb->length = length;
 	ivb->buf = buf;
 	ivb->next = dynamicIBs;
@@ -1528,7 +1528,7 @@ makeVideoModeList(void)
 		d3d9Globals.numModes += d3d9Globals.d3d9->GetAdapterModeCount(d3d9Globals.adapter, fbFormats[i]);
 
 	rwFree(d3d9Globals.modes);
-	d3d9Globals.modes = rwNewT(DisplayMode, d3d9Globals.numModes, ID_DRIVER | MEMDUR_EVENT);
+	d3d9Globals.modes = rwNewT(DisplayMode, d3d9Globals.numModes, memHint(MEMDUR_EVENT, ID_DRIVER));
 
 	// first mode is current mode as windowed
 	d3d9Globals.d3d9->GetAdapterDisplayMode(d3d9Globals.adapter, &d3d9Globals.modes[0].mode);
