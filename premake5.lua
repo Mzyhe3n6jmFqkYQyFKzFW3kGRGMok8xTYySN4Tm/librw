@@ -52,6 +52,10 @@ workspace "librw"
 		configurations { "ReleaseStatic" }
 		platforms { "win-x86-null", "win-x86-gl3", "win-x86-d3d9",
 			"win-amd64-null", "win-amd64-gl3", "win-amd64-d3d9" }
+		-- The game is built with the C++26 toolset, and a solution cannot mix
+		-- toolsets, so the libraries it links have to use the same one. v143,
+		-- the default of the vs2022 generator, cannot do C++26.
+		toolset "v145"
 	filter { "system:linux" }
 		platforms { "linux-x86-null", "linux-x86-gl3",
 		"linux-amd64-null", "linux-amd64-gl3",
