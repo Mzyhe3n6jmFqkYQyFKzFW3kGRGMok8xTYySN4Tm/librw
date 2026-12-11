@@ -63,6 +63,13 @@ add_library(librw
     d3d/xboxskin.cpp
     d3d/xboxvfmt.cpp
 
+    d3d12/d3d12.cpp
+    d3d12/d3d12device.cpp
+    d3d12/d3d12raster.cpp
+    d3d12/d3d12im2d.cpp
+    d3d12/d3d12impl.h
+    d3d12/rwd3d12.h
+
     gl/gl3.cpp
     gl/gl3device.cpp
     gl/gl3immed.cpp
@@ -207,6 +214,13 @@ elseif(LIBRW_PLATFORM_D3D9)
             d3d9
             xinput
     )
+elseif(LIBRW_PLATFORM_D3D12)
+    target_link_libraries(librw
+        PRIVATE
+            d3d12
+            dxgi
+            d3dcompiler
+    )
 endif()
 
 if(LIBRW_INSTALL)
@@ -245,6 +259,11 @@ if(LIBRW_INSTALL)
             ps2/rwps2.h
             ps2/rwps2plg.h
         DESTINATION "${LIBRW_INSTALL_INCLUDEDIR}/src/ps2"
+    )
+    install(
+        FILES
+            d3d12/rwd3d12.h
+        DESTINATION "${LIBRW_INSTALL_INCLUDEDIR}/src/d3d12"
     )
     install(
         FILES

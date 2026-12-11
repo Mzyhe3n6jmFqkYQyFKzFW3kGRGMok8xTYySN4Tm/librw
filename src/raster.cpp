@@ -15,6 +15,7 @@
 //#include "d3d/rwd3d8.h"
 //#include "d3d/rwd3d9.h"
 #include "gl/rwgl3.h"
+#include "d3d12/rwd3d12.h"
 
 #define PLUGIN_ID 0
 
@@ -460,6 +461,54 @@ d3d_to_gl3(rw::Raster *ras)
 #endif
 }
 
+#ifdef RW_D3D12
+// A TXD stores Direct3D 9 native texture data. Its DXT blocks are in the same
+// layout a BC1/BC3 resource wants, so the fast path copies them straight over
+// without an Image in the middle.
+static rw::Raster*
+d3d_to_d3d12(rw::Raster *ras)
+{
+	using namespace rw;
+
+	int dxt = 0;
+	d3d::D3dRaster *d3dras = GETD3DRASTEREXT(ras);
+	if(d3dras->customFormat){
+		switch(d3dras->format){
+		case d3d::D3DFMT_DXT1: dxt = 1; break;
+		case d3d::D3DFMT_DXT3: dxt = 3; break;
+		case d3d::D3DFMT_DXT5: dxt = 5; break;
+		}
+	}
+	if(dxt == 0)
+		return nil;
+
+	Raster *newras = Raster::create(ras->width, ras->height, ras->depth,
+	                                ras->format | Raster::TEXTURE | Raster::DONTALLOCATE);
+	if(newras == nil)
+		return nil;
+	int numLevels = ras->getNumLevels();
+	d3d12::allocateDXT(newras, dxt, numLevels, d3dras->hasAlpha);
+	if(newras->getNumLevels() < 1){
+		newras->destroy();
+		return nil;
+	}
+	for(int i = 0; i < numLevels && i < newras->getNumLevels(); i++){
+		uint8 *srcpx = ras->lock(i, Raster::LOCKREAD);
+		uint8 *dstpx = newras->lock(i, Raster::LOCKWRITE | Raster::LOCKNOFETCH);
+		if(srcpx && dstpx){
+			int32 blocksX = (newras->width + 3)/4;
+			int32 blocksY = (newras->height + 3)/4;
+			int32 blockBytes = dxt == 1 ? 8 : 16;
+			memcpy(dstpx, srcpx, (size_t)blocksX*blocksY*blockBytes);
+		}
+		ras->unlock(i);
+		newras->unlock(i);
+	}
+
+	return newras;
+}
+#endif
+
 static rw::Raster*
 xbox_to_gl3(rw::Raster *ras)
 {
@@ -515,6 +564,14 @@ Raster::convertTexToCurrentPlatform(rw::Raster *ras)
 			ras->destroy();
 			return newras;
 		}
+	}else if((ras->platform == PLATFORM_D3D8 || ras->platform == PLATFORM_D3D9) && rw::platform == PLATFORM_D3D12){
+#ifdef RW_D3D12
+		Raster *newras = d3d_to_d3d12(ras);
+		if(newras){
+			ras->destroy();
+			return newras;
+		}
+#endif
 	}else if(ras->platform == PLATFORM_XBOX && (rw::platform == PLATFORM_D3D9 || rw::platform == PLATFORM_D3D8)){
 		Raster *newras = xbox_to_d3d(ras);
 		if(newras){

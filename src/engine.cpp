@@ -17,6 +17,7 @@
 #include "d3d/rwd3d9.h"
 #include "gl/rwgl3.h"
 #include "gl/rwwdgl.h"
+#include "d3d12/rwd3d12.h"
 
 #define PLUGIN_ID 0
 
@@ -280,6 +281,7 @@ Engine::init(MemoryFunctions *memfuncs)
 	d3d9::registerPlatformPlugins();
 	wdgl::registerPlatformPlugins();
 	gl3::registerPlatformPlugins();
+	d3d12::registerPlatformPlugins();
 
 	Engine::state = Initialized;
 	return 1;
@@ -314,6 +316,8 @@ Engine::open(EngineOpenParams *p)
 	engine->device = gl3::renderdevice;
 #elif RW_D3D9
 	engine->device = d3d::renderdevice;
+#elif RW_D3D12
+	engine->device = d3d12::renderdevice;
 #else
 	engine->device = null::renderdevice;
 #endif

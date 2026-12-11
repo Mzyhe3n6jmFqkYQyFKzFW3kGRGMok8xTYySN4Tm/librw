@@ -51,7 +51,8 @@ workspace "librw"
 	filter { "system:windows" }
 		configurations { "ReleaseStatic" }
 		platforms { "win-x86-null", "win-x86-gl3", "win-x86-d3d9",
-			"win-amd64-null", "win-amd64-gl3", "win-amd64-d3d9" }
+			"win-amd64-null", "win-amd64-gl3", "win-amd64-d3d9",
+			"win-amd64-d3d12" }
 		-- The game is built with the C++26 toolset, and a solution cannot mix
 		-- toolsets, so the libraries it links have to use the same one. v143,
 		-- the default of the vs2022 generator, cannot do C++26.
@@ -88,6 +89,8 @@ workspace "librw"
 		end
 	filter { "platforms:*d3d9" }
 		defines { "RW_D3D9" }
+	filter { "platforms:*d3d12" }
+		defines { "RW_D3D12" }
 	filter { "platforms:ps2" }
 		defines { "RW_PS2" }
 		toolset "gcc"
@@ -182,7 +185,7 @@ project "librw"
 project "dumprwtree"
 	kind "ConsoleApp"
 	targetdir (Bindir)
-	removeplatforms { "*gl3", "*d3d9", "ps2" }
+	removeplatforms { "*gl3", "*d3d9", "*d3d12", "ps2" }
 	files { "tools/dumprwtree/*" }
 	includedirs { "." }
 	libdirs { Libdir }
@@ -219,6 +222,8 @@ function findlibs()
 		links { "gdi32", "d3d9" }
 	filter { "platforms:*d3d9", "action:vs*" }
 		links { "Xinput9_1_0" }
+	filter { "platforms:*d3d12" }
+		links { "d3d12", "dxgi", "d3dcompiler" }
 	filter {}
 end
 
@@ -230,6 +235,7 @@ end
 
 function skeltool(dir)
 	targetdir (Bindir)
+	removeplatforms { "*d3d12" }	-- no host window for a backend without a device yet
 	files { path.join("tools", dir, "*.cpp"),
 	        path.join("tools", dir, "*.h") }
 	vpaths {
@@ -327,7 +333,7 @@ project "ska2anm"
 	libdirs { Libdir }
 	links { "librw" }
 	findlibs()
-	removeplatforms { "*gl3", "*d3d9", "*ps2" }
+	removeplatforms { "*gl3", "*d3d9", "*d3d12", "*ps2" }
 
 --project "ps2test"
 --	kind "ConsoleApp"

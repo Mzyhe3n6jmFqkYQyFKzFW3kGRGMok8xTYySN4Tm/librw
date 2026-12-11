@@ -1,0 +1,171 @@
+// Private to the Direct3D 12 backend: the device state every file in the
+// backend needs, and the few helpers that are easier to share than to copy.
+//
+// The backend's sources are compiled on every platform the library supports,
+// so everything here is behind RW_D3D12 and the Windows headers stay out of a
+// build that has no Direct3D 12 to talk to.
+#ifndef RW_D3D12IMPL_H
+#define RW_D3D12IMPL_H
+
+#ifdef RW_D3D12
+
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <d3dcompiler.h>
+
+#include "rwd3d12.h"
+
+namespace rw {
+namespace d3d12 {
+
+enum { NUM_BUFFERS = 2 };
+enum { NUM_SRV_SLOTS = 8192 };
+enum { VERTEX_RING_SIZE = 4*1024*1024 };
+enum { MAX_IM2D_VERTICES = 10000 };
+enum { MAX_IM2D_INDICES = 10000 };
+
+struct DeviceState
+{
+	bool real;
+	bool frameOpen;
+	bool swapchainValid;
+
+	IDXGIFactory4 *factory;
+	ID3D12Device *dev;
+	ID3D12CommandQueue *queue;
+	IDXGISwapChain3 *swapchain;
+
+	ID3D12CommandAllocator *allocator[NUM_BUFFERS];
+	ID3D12GraphicsCommandList *list;
+
+	ID3D12Resource *backbuffer[NUM_BUFFERS];
+	int32 bufferState[NUM_BUFFERS];
+	ID3D12DescriptorHeap *rtvHeap;
+	uint32 rtvStride;
+	uint32 rtvNext;
+	ID3D12Resource *depth;
+	ID3D12DescriptorHeap *dsvHeap;
+
+	ID3D12Fence *fence;
+	HANDLE fenceEvent;
+	uint64 fenceValue[NUM_BUFFERS];
+	uint64 fenceCounter;
+
+	ID3D12DescriptorHeap *srvHeap;
+	uint32 srvStride;
+	uint32 srvNext;
+	uint32 *srvFree;
+	uint32 srvFreeCount;
+
+	ID3D12DescriptorHeap *samplerHeap;
+
+	ID3D12RootSignature *im2dRoot;
+	ID3D12PipelineState *im2dPSO;
+	ID3D12Resource *whiteTexture;
+
+	ID3D12Resource *vertexRing;
+	uint8 *vertexPtr;
+	uint64 vertexUsed;
+
+	// Texture uploads are batched into their own command list and executed
+	// just before the next frame: same queue, so the order holds, and no
+	// per-texture wait while the game streams its TXDs in.
+	ID3D12CommandAllocator *uploadAllocator;
+	ID3D12GraphicsCommandList *uploadList;
+	bool uploadOpen;
+	uint64 uploadFence;
+	ID3D12Resource *uploadStaging[512];
+	uint32 uploadStagingCount;
+	ID3D12Resource *uploadPending[512];
+	uint32 uploadPendingCount;
+	uint64 uploadPendingFence;
+
+	int32 width;
+	int32 height;
+	int32 backbufferIndex;
+	LARGE_INTEGER frameStart;
+	D3D12_CPU_DESCRIPTOR_HANDLE currentRTV;
+};
+
+extern DeviceState d12;
+
+// The four render states the immediate-mode pipeline actually reads. Everything
+// else is stored and returned, which is what a state cache is for.
+struct StateCache
+{
+	Raster *texture;
+	int32 textureAddressU;
+	int32 textureAddressV;
+	int32 textureFilter;
+	int32 vertexAlpha;
+	int32 srcBlend;
+	int32 destBlend;
+	int32 zTest;
+	int32 zWrite;
+	int32 fogEnable;
+	RGBA fogColor;
+	int32 cullMode;
+	int32 alphaTestFunc;
+	uint32 alphaTestRef;
+	int32 stencilEnable;
+	int32 stencilFail;
+	int32 stencilZFail;
+	int32 stencilPass;
+	int32 stencilFunc;
+	uint32 stencilRef;
+	uint32 stencilMask;
+	uint32 stencilWriteMask;
+	int32 gsAlphaTest;
+	uint32 gsAlphaTestRef;
+};
+extern StateCache stateCache;
+
+void defaultStateCache(void);
+
+// Frame handling. beginFrame opens a command list if none is open; present
+// closes it, executes it and signals the fence for the buffer it used.
+void beginFrame(void);
+void closeAndExecute(void);
+void present(uint32 flags);
+void flushGpu(void);
+void updateTargetSize(void);
+void onDeviceLost(HRESULT hr);
+void deferRelease(ID3D12Resource *resource);
+
+// Descriptor slots. A slot is allocated once per texture and not recycled
+// until the raster is destroyed.
+uint32 allocSrvSlot(void);
+void freeSrvSlot(uint32 slot);
+D3D12_CPU_DESCRIPTOR_HANDLE srvCpu(uint32 slot);
+D3D12_GPU_DESCRIPTOR_HANDLE srvGpu(uint32 slot);
+
+// The render target view of a camera texture, allocated on first use.
+D3D12_CPU_DESCRIPTOR_HANDLE ensureRasterRtv(Raster *raster);
+
+// Copies the last presented back buffer into tightly packed BGRA rows
+// (top-down). This is what a camera raster lock reads.
+bool32 grabBackBuffer(uint8 *dst, int32 width, int32 height);
+
+// Uploads texels into a subresource. Used by raster unlock and by the DXT
+// conversion path. The copy is recorded on the upload batch, which runs on the
+// same queue before the next frame.
+bool32 uploadTexture(RasterExt *ext, int32 level, const void *data, uint32 size);
+
+// Runs the batch and waits until the GPU has finished with it. Needed before a
+// readback, or before tearing the device down.
+void flushUploads(void);
+void waitForUploads(void);
+
+// Immediate mode.
+bool32 im2dOpen(void);
+void im2dClose(void);
+void im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
+	const uint16 *indices, int32 numIndices);
+
+}
+}
+
+#endif	// RW_D3D12
+
+#endif
