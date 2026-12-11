@@ -22,35 +22,6 @@ namespace rw {
 #ifdef RW_D3D9
 extern "C" void PoolBudgetAccountVideo(long long delta);
 
-static uint32
-d3dTextureBytes9(IDirect3DTexture9 *tex)
-{
-	if(tex == nil)
-		return 0;
-	uint32 size = 0;
-	uint32 levels = tex->GetLevelCount();
-	for(uint32 l = 0; l < levels; l++){
-		D3DSURFACE_DESC desc;
-		if(SUCCEEDED(tex->GetLevelDesc(l, &desc))){
-			uint32 w = desc.Width, h = desc.Height;
-			size += w * h * (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8 ||
-			                 desc.Format == D3DFMT_A2B10G10R10 || desc.Format == D3DFMT_A16B16G16R16F ? 4 : 2);
-		}
-	}
-	return size;
-}
-
-static uint32
-d3dSurfaceBytes9(IDirect3DSurface9 *surf)
-{
-	if(surf == nil)
-		return 0;
-	D3DSURFACE_DESC desc;
-	if(FAILED(surf->GetDesc(&desc)))
-		return 0;
-	uint32 bpp = desc.Format == D3DFMT_D16 ? 2 : 4;
-	return desc.Width * desc.Height * bpp;
-}
 #endif
 
 namespace d3d {
@@ -275,8 +246,11 @@ getRenderState(uint32 state, uint32 *value)
 	*value = stateCache[state].value;
 }
 
-void
-setRenderTarget(int n, void *surf)
+// The device's own view of render target n. Everything that needs to bind one
+// goes through this, so deviceCache stays the truth; the raster-shaped route
+// the engine uses is setRenderTarget(Raster*) further down.
+static void
+setRenderTargetSurface(int n, void *surf)
 {
 	if(surf != deviceCache.renderTargets[n]){
 		deviceCache.renderTargets[n] = (IDirect3DSurface9*)surf;
@@ -290,6 +264,67 @@ setDepthSurface(void *surf)
 	if(surf != deviceCache.depthSurface){
 		deviceCache.depthSurface = (IDirect3DSurface9*)surf;
 		d3ddevice->SetDepthStencilSurface(deviceCache.depthSurface);
+	}
+}
+
+// The level 0 surface of a raster, with a reference the caller releases. This
+// is what the device needs wherever it asks for a surface rather than a
+// texture: binding a target, reading one back.
+void*
+rasterGetSurface(Raster *raster)
+{
+	if(raster == nil)
+		return nil;
+	if(raster->parent)
+		raster = raster->parent;
+
+	D3dRaster *natras = GETD3DRASTEREXT(raster);
+	switch(raster->type){
+	case Raster::CAMERATEXTURE:
+	case Raster::TEXTURE:
+	case Raster::NORMAL:
+		if(natras->texture != nil){
+			IDirect3DSurface9 *surf = nil;
+			((IDirect3DTexture9*)natras->texture)->GetSurfaceLevel(0, &surf);
+			return surf;
+		}
+		return nil;
+	case Raster::ZBUFFER:
+		if(natras->texture != nil){
+			((IDirect3DSurface9*)natras->texture)->AddRef();
+			return natras->texture;
+		}
+		return nil;
+	default:
+		return nil;
+	}
+}
+
+// Bind a raster as render target 0: a camera texture's own surface, or the
+// window's backbuffer for a camera raster that has none. The device cache is
+// kept in step, so anything that binds a target through librw agrees with it.
+void
+setRenderTarget(Raster *raster)
+{
+	if(raster == nil){
+		setRenderTargetSurface(0, d3d9Globals.defaultRenderTarget);
+		return;
+	}
+	if(raster->parent)
+		raster = raster->parent;
+	assert(raster->type == Raster::CAMERA || raster->type == Raster::CAMERATEXTURE);
+
+	D3dRaster *natras = GETD3DRASTEREXT(raster);
+	if(natras->texture == nil){
+		setRenderTargetSurface(0, d3d9Globals.defaultRenderTarget);
+		return;
+	}
+
+	assert(raster->type == Raster::CAMERATEXTURE);
+	IDirect3DSurface9 *surf = (IDirect3DSurface9*)rasterGetSurface(raster);
+	if(surf != nil){
+		setRenderTargetSurface(0, surf);
+		surf->Release();
 	}
 }
 
@@ -433,7 +468,7 @@ evictD3D9Raster(Raster *raster)
 	case Raster::CAMERATEXTURE:
 		for(i = 0; i < MAXNUMRENDERTARGETS; i++)
 			if(deviceCache.renderTargets[i] == natras->texture)
-				setRenderTarget(i, i == 0 ? d3d9Globals.defaultRenderTarget : nil);
+				setRenderTargetSurface(i, i == 0 ? d3d9Globals.defaultRenderTarget : nil);
 		// fall through
 	case Raster::NORMAL:
 	case Raster::TEXTURE:
@@ -977,24 +1012,8 @@ destroyPixelShader(void *shader)
 static void
 setRenderSurfaces(Camera *cam)
 {
-	Raster *fbuf = cam->frameBuffer;
-	assert(fbuf);
-	{
-		if(fbuf->parent)
-			fbuf = fbuf->parent;
-
-		D3dRaster *natras = GETD3DRASTEREXT(fbuf);
-		assert(fbuf->type == Raster::CAMERA || fbuf->type == Raster::CAMERATEXTURE);
-		if(natras->texture == nil)
-			setRenderTarget(0, d3d9Globals.defaultRenderTarget);
-		else{
-			assert(fbuf->type == Raster::CAMERATEXTURE);
-			IDirect3DSurface9 *surf;
-			((IDirect3DTexture9*)natras->texture)->GetSurfaceLevel(0, &surf);
-			setRenderTarget(0, surf);
-			surf->Release();
-		}
-	}
+	assert(cam->frameBuffer);
+	setRenderTarget(cam->frameBuffer);
 
 	Raster *zbuf = cam->zBuffer;
 	if(zbuf){
@@ -1064,7 +1083,7 @@ releaseVidmemRasters(void)
 		case Raster::ZBUFFER:
 			// we'll leave the default surface dangling so we can tell the difference
 			if(natras->texture != d3d9Globals.defaultDepthSurf){
-				PoolBudgetAccountVideo(-(long long)d3dSurfaceBytes9((IDirect3DSurface9*)natras->texture));
+				PoolBudgetAccountVideo(-(long long)surfaceBytes((IDirect3DSurface9*)natras->texture));
 				((IDirect3DSurface9*)natras->texture)->Release();
 				natras->texture = nil;
 			}
@@ -1093,7 +1112,7 @@ recreateVidmemRasters(void)
 			natras->texture = tex;
 			if(natras->texture){
 				d3d9Globals.numTextures++;
-				PoolBudgetAccountVideo((long long)d3dTextureBytes9(tex));
+				PoolBudgetAccountVideo((long long)textureBytes(tex));
 			}
 			break;
 		}
@@ -1113,7 +1132,7 @@ recreateVidmemRasters(void)
 					d3d9Globals.present.MultiSampleType, d3d9Globals.present.MultiSampleQuality,
 					FALSE, &surf, nil);
 				natras->texture = surf;
-				PoolBudgetAccountVideo((long long)d3dSurfaceBytes9(surf));
+				PoolBudgetAccountVideo((long long)surfaceBytes(surf));
 			}
 			break;
 		}
@@ -1229,9 +1248,9 @@ releaseVideoMemory(void)
 	for(i = 0; i < MAXNUMSTREAMS; i++)
 		d3ddevice->SetStreamSource(0, nil, 0, 0);
 
-	setRenderTarget(0, d3d9Globals.defaultRenderTarget);
+	setRenderTargetSurface(0, d3d9Globals.defaultRenderTarget);
 	for(i = 1; i < MAXNUMRENDERTARGETS; i++)
-		setRenderTarget(i, nil);
+		setRenderTargetSurface(i, nil);
 	setDepthSurface(d3d9Globals.defaultDepthSurf);
 
 	releaseVidmemRasters();
@@ -1480,6 +1499,16 @@ findFormatDepth(uint32 format)
 	case D3DFMT_D24X8:	return 32;
 	case D3DFMT_D24X4S4:	return 32;
 	case D3DFMT_D32:	return 32;
+
+	// The floating point ones a render target of an HDR frame is made of.
+	case D3DFMT_L16:	return 16;
+	case D3DFMT_R16F:	return 16;
+	case D3DFMT_G16R16F:	return 32;
+	case D3DFMT_R32F:	return 32;
+	case D3DFMT_A16B16G16R16F:	return 64;
+	case D3DFMT_G32R32F:	return 64;
+	case D3DFMT_A32B32G32R32F:	return 128;
+	case D3DFMT_Q16W16V16U16:	return 64;
 
 	default:	return 0;
 	}

@@ -56,6 +56,12 @@ extern D3d9Globals d3d9Globals;
 void addVidmemRaster(Raster *raster);
 void removeVidmemRaster(Raster *raster);
 
+// How many bytes a native resource is, for the engine's video memory budget.
+// The same count is used when the resource is built, released and rebuilt after
+// a device reset, or the budget drifts on every resolution change.
+uint32 textureBytes(IDirect3DTexture9 *tex);
+uint32 surfaceBytes(IDirect3DSurface9 *surf);
+
 void addDynamicVB(uint32 length, uint32 fvf, IDirect3DVertexBuffer9 **buf);	// NB: don't share this pointer
 void removeDynamicVB(IDirect3DVertexBuffer9 **buf);
 

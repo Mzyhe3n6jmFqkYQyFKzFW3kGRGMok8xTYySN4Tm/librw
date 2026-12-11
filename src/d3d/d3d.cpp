@@ -50,6 +50,9 @@ calculateTextureSize(uint32 width, uint32 height, uint32 depth, uint32 format)
 	case D3DFMT_D16:
 	case D3DFMT_UYVY:
 	case D3DFMT_YUY2:
+	case D3DFMT_L16:
+	case D3DFMT_R16F:
+	case D3DFMT_CxV8U8:
 		return width * 2 * height * depth;
 	case D3DFMT_R8G8B8:
 		return width * 3 * height * depth;
@@ -68,7 +71,18 @@ calculateTextureSize(uint32 width, uint32 height, uint32 depth, uint32 format)
 	case D3DFMT_D24S8:
 	case D3DFMT_D24X8:
 	case D3DFMT_D24X4S4:
+	case D3DFMT_R32F:
+	case D3DFMT_G16R16F:
+	case D3DFMT_D32F_LOCKABLE:
+	case D3DFMT_D24FS8:
 		return width * 4 * height * depth;
+	case D3DFMT_A16B16G16R16:
+	case D3DFMT_Q16W16V16U16:
+	case D3DFMT_G32R32F:
+	case D3DFMT_A16B16G16R16F:
+		return width * 8 * height * depth;
+	case D3DFMT_A32B32G32R32F:
+		return width * 16 * height * depth;
 	case D3DFMT_DXT1:
 		assert(depth <= 1);
 		return ((width + 3) >> 2) * ((height + 3) >> 2) * 8;
@@ -84,11 +98,13 @@ calculateTextureSize(uint32 width, uint32 height, uint32 depth, uint32 format)
 // Native resources on the D3D9 device are memory the engine should know about:
 // managed textures and the vertex buffers it keeps are part of the process, and
 // the rest is video memory the game competes for. They are reported to the
-// engine's budget under their own name.
+// engine's budget under their own name. Both counts are shared with
+// d3ddevice.cpp, which needs the same number when it releases and rebuilds
+// these resources for a device reset.
 #ifdef RW_D3D9
 extern "C" void PoolBudgetAccountVideo(long long delta);
 
-static uint32
+uint32
 textureBytes(IDirect3DTexture9 *tex)
 {
 	if(tex == nil)
@@ -103,7 +119,7 @@ textureBytes(IDirect3DTexture9 *tex)
 	return size;
 }
 
-static uint32
+uint32
 surfaceBytes(IDirect3DSurface9 *surf)
 {
 	if(surf == nil)
@@ -517,6 +533,43 @@ rasterCreateCameraTexture(Raster *raster)
 		RWERROR((ERR_NOTEXTURE));
 		return nil;
 	}
+	d3d9Globals.numTextures++;
+	PoolBudgetAccountVideo((long long)textureBytes(tex));
+	addVidmemRaster(raster);
+	return raster;
+}
+
+// A render target of a D3D9 format that no Raster::Format names, which is what
+// a frame in a floating point format needs. The texture is made, counted and
+// put on the reset list exactly as a camera texture is, so the device reset
+// path rebuilds it like any other target, and the raster owns it from here on.
+Raster*
+rasterCreateRenderTarget(int32 width, int32 height, uint32 format)
+{
+	IDirect3DTexture9 *tex = nil;
+	HRESULT hr = d3ddevice->CreateTexture(width, height, 1,
+				D3DUSAGE_RENDERTARGET,
+				(D3DFORMAT)format, D3DPOOL_DEFAULT, &tex, nil);
+	if(FAILED(hr) || tex == nil){
+		RWERROR((ERR_NOTEXTURE));
+		return nil;
+	}
+
+	Raster *raster = Raster::create(width, height, findFormatDepth(format),
+			Raster::CAMERATEXTURE | Raster::C8888 | Raster::DONTALLOCATE,
+			PLATFORM_D3D9);
+	if(raster == nil){
+		tex->Release();
+		return nil;
+	}
+
+	D3dRaster *natras = GETD3DRASTEREXT(raster);
+	natras->format = format;
+	natras->texture = tex;
+	natras->customFormat = 1;
+	raster->depth = findFormatDepth(format);
+	raster->flags &= ~Raster::DONTALLOCATE;
+
 	d3d9Globals.numTextures++;
 	PoolBudgetAccountVideo((long long)textureBytes(tex));
 	addVidmemRaster(raster);

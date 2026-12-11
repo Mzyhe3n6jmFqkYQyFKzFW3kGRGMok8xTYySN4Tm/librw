@@ -293,6 +293,28 @@ extern int32 nativeRasterOffset;
 void registerNativeRaster(void);
 #define GETD3DRASTEREXT(raster) PLUGINOFFSET(rw::d3d::D3dRaster, raster, rw::d3d::nativeRasterOffset)
 
+// Render targets
+
+#ifdef RW_D3D9
+// A render target of a D3D9 format that no Raster::Format names, which is what a
+// frame in a floating point format needs. It is created, counted and put on the
+// device reset list exactly as a camera texture is, so a reset rebuilds it like
+// any other target, and the raster owns the texture from then on.
+Raster *rasterCreateRenderTarget(int32 width, int32 height, uint32 format);
+
+// Bind a raster as render target 0: a camera texture's own surface, or the
+// window's backbuffer for a camera raster that has none. The device cache stays
+// in step, so anything that binds a target through librw agrees with this.
+void setRenderTarget(Raster *raster);
+
+// The level 0 surface of a raster, or nil when it has none, with a reference
+// the caller releases. The surface is an IDirect3DSurface9, but this header does
+// not carry the Direct3D types, so it travels as a void * and the caller casts
+// it where d3d9.h is already in reach. It is for the places where the device
+// wants a surface rather than a texture: binding a target, reading one back.
+void *rasterGetSurface(Raster *raster);
+#endif
+
 // Rendering
 
 void setRenderState(uint32 state, uint32 value);
@@ -304,6 +326,11 @@ void getSamplerState(uint32 stage, uint32 type, uint32 *value);
 void flushCache(void);
 
 void setTexture(uint32 stage, Texture *tex);
+#ifdef RW_D3D9
+// Put a raster on a texture stage, or the white texture back on it with nil.
+// Sampler state belongs to the stage and stays with setSamplerState.
+void setRasterStage(uint32 stage, Raster *raster);
+#endif
 void setMaterial(const RGBA &color, const SurfaceProperties &surfaceprops, float extraSurfProp = 0.0f);
 inline void setMaterial(uint32 flags, const RGBA &color, const SurfaceProperties &surfaceprops, float extraSurfProp = 0.0f)
 {
