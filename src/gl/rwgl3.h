@@ -287,6 +287,9 @@ struct Gl3Caps
 	int glversion;
 	bool dxtSupported;
 	bool astcSupported;	// not used yet
+	// RGTC (BC4/BC5) is core in GL 3.0 and is what a two channel normal map
+	// wants; asked for separately because a device may have S3TC without it.
+	bool rgtcSupported;
 	float maxAnisotropy;
 };
 extern Gl3Caps gl3Caps;
@@ -294,6 +297,11 @@ extern Gl3Caps gl3Caps;
 // In most cases that's not an issue, but when it is,
 // this has to be set before the texture is filled:
 extern bool32 needToReadBackTextures;
+
+// The DXT codes allocateDXT understands: 1, 3 and 5 are DXT1/3/5. BC5 (GL's
+// RGTC2) has no D3D9 equivalent and no DXT number, so it gets one of its own;
+// only the GL3 backend accepts it.
+#define DXT_BC5 105
 
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
 

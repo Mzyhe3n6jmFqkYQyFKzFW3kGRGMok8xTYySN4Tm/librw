@@ -1975,6 +1975,8 @@ initOpenGL(void)
 */
 	gl3Caps.dxtSupported = !!GLAD_GL_EXT_texture_compression_s3tc;
 	gl3Caps.astcSupported = !!GLAD_GL_KHR_texture_compression_astc_ldr;
+	// RGTC became core in 3.0 and this backend asks for a 3.x profile anyway.
+	gl3Caps.rgtcSupported = gl3Caps.glversion >= 30;
 
 	glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &gl3Caps.maxAnisotropy);
 

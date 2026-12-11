@@ -38,6 +38,7 @@ getLevelSize(Raster *raster, int32 level)
 	case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
 	case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
 	case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+	case GL_COMPRESSED_RG_RGTC2:
 		minDim = 4;
 		break;
 	}
@@ -300,6 +301,16 @@ allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha)
 		natras->internalFormat = GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
 		natras->format = GL_RGBA;
 		// 4x4 in 16 bytes
+		raster->stride = raster->width;
+		break;
+	case DXT_BC5:
+		// Two channels, 8 bits each, block compressed like BC4: the format a
+		// tangent space normal wants, since x and y fit in two blocks exactly
+		// and z is reconstructed in the shader. S3TC would spend a whole colour
+		// block on one axis and quantise both to 565.
+		natras->internalFormat = GL_COMPRESSED_RG_RGTC2;
+		natras->format = GL_RG;
+		// 4x4 in 16 bytes, the same size as DXT5
 		raster->stride = raster->width;
 		break;
 	default:
