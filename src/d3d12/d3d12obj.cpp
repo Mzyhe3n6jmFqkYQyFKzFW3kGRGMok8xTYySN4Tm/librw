@@ -1,0 +1,725 @@
+// The object side of the backend: Im3D and the default geometry pipeline.
+//
+// Both draw through one vertex layout, and it is the Direct3D 9 one: an Im3D
+// vertex is a float3 position, a float3 normal, a packed colour and a float2
+// texture coordinate, 36 bytes. The map's geometry is converted into exactly
+// that at instance time, so a batch costs one draw and no per-frame conversion.
+//
+// The vertex shader takes a combined world*view*proj matrix in root constants
+// and multiplies it the way the Direct3D 9 shader does (mul(matrix, vector),
+// with the matrix uploaded row-major and read column-major, which is the same
+// product). The pixel shader is vertex colour times texture, with the same fog
+// the Direct3D 9 default shader applies and an alpha test, because the map has
+// cut-outs. Lighting is not here yet: surfaces are their prelight and their
+// texture, which is what "position + colour" means in this phase.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <assert.h>
+
+#include "../rwbase.h"
+#include "../rwplg.h"
+#include "../rwrender.h"
+#include "../rwpipeline.h"
+#include "../rwobjects.h"
+#include "../rwengine.h"
+
+#include "rwd3d12.h"
+
+#ifdef RW_D3D12
+
+#include <windows.h>
+#include <d3d12.h>
+#include <d3dcompiler.h>
+
+#include "d3d12impl.h"
+
+#define PLUGIN_ID ID_DRIVER
+
+namespace rw {
+namespace d3d12 {
+
+uint64 drawCalls;
+uint64 drawnTriangles;
+
+enum { MAX_IM3D_VERTICES = 10000 };
+
+static const char *objSource =
+"cbuffer Object : register(b1)\n"
+"{\n"
+"	float4x4 transform;	// world * view * proj, row-major floats\n"
+"	float4 matColour;\n"
+"	float4 alphaParams;	// alpha func, ref, use texture, 0\n"
+"	float4 fogColor;\n"
+"	float4 fogData;		// start, end, range, disable\n"
+"};\n"
+"\n"
+"struct VSIn\n"
+"{\n"
+"	float3 pos : POSITION;\n"
+"	float3 normal : NORMAL;\n"
+"	float4 color : COLOR0;\n"
+"	float2 uv : TEXCOORD0;\n"
+"};\n"
+"\n"
+"struct VSOut\n"
+"{\n"
+"	float4 pos : SV_Position;\n"
+"	float4 color : COLOR0;\n"
+"	float2 uv : TEXCOORD0;\n"
+"	float fog : TEXCOORD1;\n"
+"};\n"
+"\n"
+"VSOut VSMain(VSIn i)\n"
+"{\n"
+"	VSOut o;\n"
+"	float4 p = mul(transform, float4(i.pos, 1.0));\n"
+"	o.pos = p;\n"
+"	o.color = i.color * matColour;\n"
+"	o.uv = i.uv;\n"
+"	o.fog = clamp((p.w - fogData.y) * fogData.z, fogData.w, 1.0);\n"
+"	return o;\n"
+"}\n"
+"\n"
+"Texture2D tex0 : register(t0);\n"
+"SamplerState samp0 : register(s0);\n"
+"\n"
+"float4 PSMain(VSOut i) : SV_Target\n"
+"{\n"
+"	float4 c = i.color;\n"
+"	if(alphaParams.z > 0.5)\n"
+"		c *= tex0.Sample(samp0, i.uv);\n"
+"	c.rgb = lerp(fogColor.rgb, c.rgb, i.fog);\n"
+"	if(alphaParams.x > 0.5)\n"
+"	{\n"
+"		if(alphaParams.x < 1.5)\n"
+"		{\n"
+"			if(c.a < alphaParams.y)\n"
+"				discard;\n"
+"		}\n"
+"		else\n"
+"		{\n"
+"			if(c.a >= alphaParams.y)\n"
+"				discard;\n"
+"		}\n"
+"	}\n"
+"	return c;\n"
+"}\n";
+
+static bool32
+compileShader(const char *entry, const char *target, ID3DBlob **blob)
+{
+	ID3DBlob *errors = nil;
+	UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+#ifdef _DEBUG
+	flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#endif
+	HRESULT hr = D3DCompile(objSource, strlen(objSource), "object.hlsl", nil, nil,
+	                        entry, target, flags, 0, blob, &errors);
+	if(FAILED(hr)){
+		printf("d3d12: %s failed to compile: %s\n", entry,
+		       errors ? (const char*)errors->GetBufferPointer() : "(no message)");
+		if(errors)
+			errors->Release();
+		return 0;
+	}
+	if(errors)
+		errors->Release();
+	return 1;
+}
+
+// --- pipeline ------------------------------------------------------------
+
+static bool32
+createObjectPipeline(void)
+{
+	if(!createRootSignature(0, &d12.objRoot))
+		return 0;
+
+	ID3DBlob *vs = nil, *ps = nil;
+	if(!compileShader("VSMain", "vs_5_1", &vs))
+		return 0;
+	if(!compileShader("PSMain", "ps_5_1", &ps)){
+		vs->Release();
+		return 0;
+	}
+
+	D3D12_INPUT_ELEMENT_DESC layout[4] = {
+		{ "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,
+		  (UINT)offsetof(Im3DVertex, position), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+		{ "NORMAL", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,
+		  (UINT)offsetof(Im3DVertex, normal), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+		{ "COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0,
+		  (UINT)offsetof(Im3DVertex, color), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+		{ "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0,
+		  (UINT)offsetof(Im3DVertex, u), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
+	};
+
+	// One pipeline state per topology group. A state names the group it
+	// draws, and Im3D asks for lines and points as well as triangles; a single
+	// triangle state used for a line batch is a validation error and nothing
+	// on screen.
+	struct { D3D12_PRIMITIVE_TOPOLOGY_TYPE type; ID3D12PipelineState **out; } states[3] = {
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, &d12.objPSO },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, &d12.objPSOLine },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, &d12.objPSOPoint },
+	};
+
+	for(int i = 0; i < 3; i++){
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pso;
+		memset(&pso, 0, sizeof(pso));
+		pso.pRootSignature = d12.objRoot;
+		pso.VS.pShaderBytecode = vs->GetBufferPointer();
+		pso.VS.BytecodeLength = vs->GetBufferSize();
+		pso.PS.pShaderBytecode = ps->GetBufferPointer();
+		pso.PS.BytecodeLength = ps->GetBufferSize();
+		pso.InputLayout.pInputElementDescs = layout;
+		pso.InputLayout.NumElements = 4;
+		pso.PrimitiveTopologyType = states[i].type;
+
+		pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		// The map's winding is the Direct3D 9 one, and the matrices are the
+		// same, so back face culling would be right; it is left off for now
+		// because a wrong winding would silently delete half a street.
+		pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pso.RasterizerState.FrontCounterClockwise = FALSE;
+		pso.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
+		pso.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+		pso.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+		pso.RasterizerState.DepthClipEnable = TRUE;
+		pso.RasterizerState.MultisampleEnable = FALSE;
+		pso.RasterizerState.AntialiasedLineEnable = FALSE;
+
+		pso.BlendState.RenderTarget[0].BlendEnable = TRUE;
+		pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+		pso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+		pso.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+		pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+		pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+		pso.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+		pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+
+		pso.DepthStencilState.DepthEnable = TRUE;
+		pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+		pso.DepthStencilState.StencilEnable = FALSE;
+
+		pso.SampleMask = UINT_MAX;
+		pso.NumRenderTargets = 1;
+		pso.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+		pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+		pso.SampleDesc.Count = 1;
+
+		HRESULT hr = d12.dev->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(states[i].out));
+		if(FAILED(hr)){
+			printf("d3d12: object pipeline creation failed: 0x%08x\n", (unsigned)hr);
+			vs->Release();
+			ps->Release();
+			return 0;
+		}
+	}
+	vs->Release();
+	ps->Release();
+	return 1;
+}
+
+// --- state and draws -----------------------------------------------------
+
+struct ObjectConstants
+{
+	float transform[16];
+	float matColour[4];
+	float alphaParams[4];
+	float fogColor[4];
+	float fogData[4];
+};
+
+static void
+fillConstants(ObjectConstants *c, const float *combined, RGBA colour, bool32 textured)
+{
+	memcpy(c->transform, combined, sizeof(c->transform));
+
+	c->matColour[0] = colour.red/255.0f;
+	c->matColour[1] = colour.green/255.0f;
+	c->matColour[2] = colour.blue/255.0f;
+	c->matColour[3] = colour.alpha/255.0f;
+
+	c->alphaParams[0] = (float)stateCache.alphaTestFunc;
+	c->alphaParams[1] = stateCache.alphaTestRef/255.0f;
+	c->alphaParams[2] = textured ? 1.0f : 0.0f;
+	c->alphaParams[3] = 0.0f;
+
+	RGBA fog = stateCache.fogColor;
+	c->fogColor[0] = fog.red/255.0f;
+	c->fogColor[1] = fog.green/255.0f;
+	c->fogColor[2] = fog.blue/255.0f;
+	c->fogColor[3] = 1.0f;
+
+	Camera *cam = (Camera*)engine->currentCamera;
+	float32 start = 0.0f, end = 0.0f;
+	if(cam){
+		start = cam->fogPlane;
+		end = cam->farPlane;
+	}
+	c->fogData[0] = start;
+	c->fogData[1] = end;
+	c->fogData[2] = start != end ? 1.0f/(start - end) : 0.0f;
+	c->fogData[3] = stateCache.fogEnable ? 0.0f : 1.0f;
+}
+
+static void
+bindObject(const float *combined, RGBA colour, Raster *texture)
+{
+	d12.list->SetGraphicsRootSignature(d12.objRoot);
+
+	RasterExt *ext = nil;
+	if(texture && texture->platform == PLATFORM_D3D12)
+		ext = getRasterExt(texture);
+	uint32 srv;
+	bool32 textured = false;
+	if(ext && ext->srv != 0xFFFFFFFF){
+		srv = ext->srv;
+		textured = true;
+	}else
+		srv = whiteSrvSlot();
+	d12.list->SetGraphicsRootDescriptorTable(1, srvGpu(srv));
+
+	ObjectConstants constants;
+	fillConstants(&constants, combined, colour, textured);
+	d12.list->SetGraphicsRoot32BitConstants(2, 32, &constants, 0);
+}
+
+// One draw from a run of vertices already in the ring.
+static void
+drawRingBatch(uint32 offset, int32 numVertices, PrimitiveType primType)
+{
+	D3D12_VERTEX_BUFFER_VIEW vb;
+	vb.BufferLocation = d12.vertexRing->GetGPUVirtualAddress() + offset;
+	vb.SizeInBytes = numVertices*sizeof(Im3DVertex);
+	vb.StrideInBytes = sizeof(Im3DVertex);
+	d12.list->IASetVertexBuffers(0, 1, &vb);
+
+	D3D12_PRIMITIVE_TOPOLOGY topo;
+	int32 count;
+	ID3D12PipelineState *state;
+	switch(primType){
+	case PRIMTYPELINELIST:
+		topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST;
+		count = numVertices/2*2;
+		state = d12.objPSOLine;
+		break;
+	case PRIMTYPEPOLYLINE:
+		topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
+		count = numVertices;
+		state = d12.objPSOLine;
+		break;
+	case PRIMTYPETRISTRIP:
+		topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+		count = numVertices;
+		state = d12.objPSO;
+		if(count >= 3)
+			drawnTriangles += count-2;
+		break;
+	case PRIMTYPEPOINTLIST:
+		topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
+		count = numVertices;
+		state = d12.objPSOPoint;
+		break;
+	case PRIMTYPETRILIST:
+	default:
+		topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+		count = numVertices/3*3;
+		state = d12.objPSO;
+		drawnTriangles += count/3;
+		break;
+	}
+	d12.list->SetPipelineState(state);
+	d12.list->IASetPrimitiveTopology(topo);
+	d12.list->DrawInstanced(count, 1, 0, 0);
+	drawCalls++;
+}
+
+// --- Im3D ----------------------------------------------------------------
+
+// The transformed vertices are kept on the CPU as well as in the ring: an
+// indexed or fan draw has to rearrange them, and reading them back out of the
+// ring would break if another draw forced the ring to wrap in between.
+static Im3DVertex im3dVertices[MAX_IM3D_VERTICES];
+static int32 im3dNumVertices;
+static uint32 im3dOffset;
+static float im3dMatrix[16];
+static bool32 im3dValid;
+
+void
+im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
+{
+	im3dValid = 0;
+	(void)flags;	// lighting and vertex layout flags are not used yet
+	if(!d12.real || vertices == nil || numVertices <= 0 || !d12.objPSO)
+		return;
+	if(numVertices > MAX_IM3D_VERTICES)
+		return;
+	if(!d12.frameOpen)
+		beginFrame();
+	if(!d12.frameOpen)
+		return;
+
+	memcpy(im3dVertices, vertices, (size_t)numVertices*sizeof(Im3DVertex));
+	uploadVerticesRing(im3dVertices, numVertices, sizeof(Im3DVertex), &im3dOffset);
+	if(!d12.frameOpen)
+		return;
+
+	Camera *cam = (Camera*)engine->currentCamera;
+	RawMatrix m, view, combined;
+	if(world)
+		convMatrix(&m, world);
+	else
+		RawMatrix::setIdentity(&m);
+	if(cam){
+		RawMatrix::mult(&view, &m, &cam->devView);
+		RawMatrix::mult(&combined, &view, &cam->devProj);
+	}else
+		combined = m;
+	memcpy(im3dMatrix, &combined, sizeof(im3dMatrix));
+
+	im3dNumVertices = numVertices;
+	im3dValid = 1;
+}
+
+static Im3DVertex im3dExpanded[(MAX_IM3D_VERTICES-2)*3];
+
+void
+im3dRenderPrimitive(PrimitiveType primType)
+{
+	if(!im3dValid)
+		return;
+	RGBA white = makeRGBA(255, 255, 255, 255);
+	bindObject(im3dMatrix, white, stateCache.texture);
+
+	if(primType == PRIMTYPETRIFAN){
+		// Direct3D 12 has no fan topology.
+		int32 n = 0;
+		for(int32 i = 1; i < im3dNumVertices-1; i++){
+			im3dExpanded[n++] = im3dVertices[0];
+			im3dExpanded[n++] = im3dVertices[i];
+			im3dExpanded[n++] = im3dVertices[i+1];
+		}
+		uint32 off = 0;
+		uploadVerticesRing(im3dExpanded, n, sizeof(Im3DVertex), &off);
+		drawRingBatch(off, n, PRIMTYPETRILIST);
+		return;
+	}
+	drawRingBatch(im3dOffset, im3dNumVertices, primType);
+}
+
+void
+im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices)
+{
+	if(!im3dValid || indices == nil || numIndices <= 0)
+		return;
+	if(numIndices > (int32)nelem(im3dExpanded))
+		return;
+	uint16 *idx = (uint16*)indices;
+	int32 n = numIndices;
+	for(int32 i = 0; i < numIndices; i++)
+		im3dExpanded[i] = im3dVertices[idx[i]];
+
+	RGBA white = makeRGBA(255, 255, 255, 255);
+	bindObject(im3dMatrix, white, stateCache.texture);
+
+	uint32 off = 0;
+	uploadVerticesRing(im3dExpanded, n, sizeof(Im3DVertex), &off);
+	drawRingBatch(off, n, primType);
+}
+
+void
+im3dEnd(void)
+{
+	im3dValid = 0;
+}
+
+// --- the default geometry pipeline ---------------------------------------
+
+// One pass over the geometry, at instance time: positions, normals, prelight
+// colour and the first texture coordinate go into the Im3DVertex layout. This
+// runs once per geometry, and again only when the geometry's own data changed;
+// a frame costs draws and no conversion.
+static void
+fillVertices(Geometry *geo, InstanceDataHeader *header)
+{
+	uint8 *mapped = nil;
+	D3D12_RANGE range = { 0, 0 };
+	header->vertexBuffer->Map(0, &range, (void**)&mapped);
+	if(mapped == nil)
+		return;
+
+	int32 n = (int32)header->totalNumVertex;
+	V3d *verts = geo->morphTargets[0].vertices;
+	V3d *normals = (geo->flags & Geometry::NORMALS) ? geo->morphTargets[0].normals : nil;
+	TexCoords *uv = geo->numTexCoordSets > 0 ? geo->texCoords[0] : nil;
+
+	for(int32 i = 0; i < n; i++){
+		Im3DVertex *v = (Im3DVertex*)(mapped + (size_t)i*sizeof(Im3DVertex));
+		v->position = verts[i];
+		if(normals)
+			v->normal = normals[i];
+		else
+			v->normal.set(0.0f, 0.0f, 0.0f);
+		if((geo->flags & Geometry::PRELIT) && geo->colors)
+			v->setColor(geo->colors[i].red, geo->colors[i].green,
+			            geo->colors[i].blue, geo->colors[i].alpha);
+		else
+			v->setColor(255, 255, 255, 255);
+		v->u = uv ? uv[i].u : 0.0f;
+		v->v = uv ? uv[i].v : 0.0f;
+	}
+	header->vertexBuffer->Unmap(0, nil);
+}
+
+static void
+buildMeshes(Geometry *geo, InstanceDataHeader *header)
+{
+	MeshHeader *meshh = geo->meshHeader;
+	header->serialNumber = meshh->serialNum;
+	header->numMeshes = meshh->numMeshes;
+	header->strip = meshh->flags == MeshHeader::TRISTRIP;
+	header->totalNumVertex = geo->numVertices;
+	header->totalNumIndex = meshh->totalIndices;
+	header->stride = sizeof(Im3DVertex);
+	header->meshes = rwNewT(InstanceMesh, header->numMeshes, memHint(MEMDUR_EVENT, ID_GEOMETRY));
+
+	uint64 ibytes = (uint64)header->totalNumIndex*2;
+	ibytes = (ibytes + 15) & ~15ULL;
+	uint8 *indexMapped = nil;
+	header->indexBuffer = createUploadRing(ibytes > 0 ? ibytes : 16, &indexMapped);
+	uint16 *indices = (uint16*)indexMapped;
+
+	InstanceMesh *inst = header->meshes;
+	Mesh *mesh = meshh->getMeshes();
+	uint32 startIndex = 0;
+	for(uint32 i = 0; i < header->numMeshes; i++, mesh++, inst++){
+		findMinVertAndNumVertices(mesh->indices, mesh->numIndices,
+		                          &inst->minVert, (int32*)&inst->numVertices);
+		inst->startIndex = startIndex;
+		inst->numIndices = mesh->numIndices;
+		inst->material = mesh->material;
+		inst->vertexAlpha = 0;
+		for(uint32 j = 0; j < mesh->numIndices; j++){
+			uint16 index = mesh->indices[j];
+			indices[startIndex+j] = index - inst->minVert;
+			if((geo->flags & Geometry::PRELIT) && geo->colors &&
+			   geo->colors[index].alpha != 255)
+				inst->vertexAlpha = 1;
+		}
+		startIndex += inst->numIndices;
+	}
+
+	uint64 vbytes = (uint64)header->totalNumVertex*header->stride;
+	vbytes = (vbytes + 15) & ~15ULL;
+	uint8 *vertexMapped = nil;
+	header->vertexBuffer = createUploadRing(vbytes > 0 ? vbytes : 16, &vertexMapped);
+}
+
+void
+defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance)
+{
+	if(!reinstance)
+		buildMeshes(geo, header);
+	if(header->vertexBuffer == nil)
+		return;
+	fillVertices(geo, header);
+}
+
+void
+defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header)
+{
+	if(header->vertexBuffer){
+		header->vertexBuffer->Release();
+		header->vertexBuffer = nil;
+	}
+	if(header->indexBuffer){
+		header->indexBuffer->Release();
+		header->indexBuffer = nil;
+	}
+	if(header->meshes){
+		rwFree(header->meshes);
+		header->meshes = nil;
+	}
+	(void)geo;
+}
+
+void
+defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
+{
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(cam == nil)
+		return;
+
+	RawMatrix world, worldview, combined;
+	convMatrix(&world, atomic->getFrame()->getLTM());
+	RawMatrix::mult(&worldview, &world, &cam->devView);
+	RawMatrix::mult(&combined, &worldview, &cam->devProj);
+
+
+	D3D12_VERTEX_BUFFER_VIEW vb;
+	vb.BufferLocation = header->vertexBuffer->GetGPUVirtualAddress();
+	vb.SizeInBytes = header->totalNumVertex*header->stride;
+	vb.StrideInBytes = header->stride;
+
+	D3D12_INDEX_BUFFER_VIEW ib;
+	ib.BufferLocation = header->indexBuffer->GetGPUVirtualAddress();
+	ib.SizeInBytes = header->totalNumIndex*2;
+	ib.Format = DXGI_FORMAT_R16_UINT;
+
+	InstanceMesh *inst = header->meshes;
+	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
+		Material *m = inst->material;
+		if(m == nil)
+			continue;
+		d12.list->SetPipelineState(d12.objPSO);
+		bindObject((const float*)&combined, m->color,
+		           m->texture ? m->texture->raster : nil);
+		d12.list->IASetVertexBuffers(0, 1, &vb);
+		d12.list->IASetIndexBuffer(&ib);
+		d12.list->IASetPrimitiveTopology(header->strip ?
+			D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP :
+			D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		d12.list->DrawIndexedInstanced(inst->numIndices, 1, inst->startIndex, 0, 0);
+		drawCalls++;
+		if(header->strip){
+			if(inst->numIndices >= 3)
+				drawnTriangles += inst->numIndices-2;
+		}else
+			drawnTriangles += inst->numIndices/3;
+	}
+}
+
+// --- ObjPipeline ---------------------------------------------------------
+
+static void
+pipeInstance(ObjPipeline *pipe, Atomic *atomic)
+{
+	Geometry *geo = atomic->geometry;
+	if(geo->flags & Geometry::NATIVE)
+		return;
+
+	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
+	if(header && header->serialNumber != geo->meshHeader->serialNum){
+		// The mesh changed under us; throw the instance data away and build it
+		// again.
+		pipe->uninstanceCB(geo, header);
+		rwFree(header);
+		geo->instData = nil;
+		header = nil;
+	}
+	if(geo->instData == nil){
+		header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
+		header->platform = PLATFORM_D3D12;
+		geo->instData = header;
+		pipe->instanceCB(geo, header, 0);
+	}else if(geo->lockedSinceInst){
+		pipe->instanceCB(geo, (InstanceDataHeader*)geo->instData, 1);
+	}
+	geo->lockedSinceInst = 0;
+}
+
+static void
+pipeUninstance(ObjPipeline *pipe, Atomic *atomic)
+{
+	Geometry *geo = atomic->geometry;
+	if((geo->flags & Geometry::NATIVE) == 0)
+		return;
+	if(geo->instData){
+		pipe->uninstanceCB(geo, (InstanceDataHeader*)geo->instData);
+		rwFree(geo->instData);
+		geo->instData = nil;
+	}
+	geo->flags &= ~Geometry::NATIVE;
+}
+
+static void
+pipeRender(ObjPipeline *pipe, Atomic *atomic)
+{
+	// Rendering an atomic implies having instance data for its geometry; the
+	// Direct3D 9 wrapper does the same, so a caller that only renders (the
+	// game's entity render) still gets a vertex buffer.
+	pipeInstance(pipe, atomic);
+	InstanceDataHeader *header = (InstanceDataHeader*)atomic->geometry->instData;
+	if(header == nil || header->platform != PLATFORM_D3D12)
+		return;
+	if(!d12.frameOpen)
+		beginFrame();
+	if(!d12.frameOpen)
+		return;
+	pipe->renderCB(atomic, header);
+}
+
+static void
+trampolineInstance(rw::ObjPipeline *pipe, Atomic *atomic)
+{
+	pipeInstance((ObjPipeline*)pipe, atomic);
+}
+
+static void
+trampolineUninstance(rw::ObjPipeline *pipe, Atomic *atomic)
+{
+	pipeUninstance((ObjPipeline*)pipe, atomic);
+}
+
+static void
+trampolineRender(rw::ObjPipeline *pipe, Atomic *atomic)
+{
+	pipeRender((ObjPipeline*)pipe, atomic);
+}
+
+void
+ObjPipeline::init(void)
+{
+	this->rw::ObjPipeline::init(PLATFORM_D3D12);
+	this->instanceCB = nil;
+	this->uninstanceCB = nil;
+	this->renderCB = nil;
+}
+
+ObjPipeline*
+ObjPipeline::create(void)
+{
+	ObjPipeline *pipe = rwNewT(ObjPipeline, 1, MEMDUR_GLOBAL);
+	pipe->init();
+	pipe->impl.instance = trampolineInstance;
+	pipe->impl.uninstance = trampolineUninstance;
+	pipe->impl.render = trampolineRender;
+	return pipe;
+}
+
+ObjPipeline*
+makeDefaultPipeline(void)
+{
+	ObjPipeline *pipe = ObjPipeline::create();
+	pipe->instanceCB = defaultInstanceCB;
+	pipe->uninstanceCB = defaultUninstanceCB;
+	pipe->renderCB = defaultRenderCB;
+	return pipe;
+}
+
+bool32
+objOpen(void)
+{
+	if(!d12.real)
+		return 1;
+	return createObjectPipeline();
+}
+
+void
+objClose(void)
+{
+	if(d12.objPSO){ d12.objPSO->Release(); d12.objPSO = nil; }
+	if(d12.objPSOLine){ d12.objPSOLine->Release(); d12.objPSOLine = nil; }
+	if(d12.objPSOPoint){ d12.objPSOPoint->Release(); d12.objPSOPoint = nil; }
+	if(d12.objRoot){ d12.objRoot->Release(); d12.objRoot = nil; }
+}
+
+}
+}
+
+#endif	// RW_D3D12

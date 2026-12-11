@@ -442,6 +442,13 @@ uploadTexture(RasterExt *ext, int32 level, const void *data, uint32 size)
 			return 0;
 	}
 
+	// The allocator may only be reset once the batch it fed has finished.
+	if(d12.uploadFence != 0 && d12.fence->GetCompletedValue() < d12.uploadFence){
+		d12.fence->SetEventOnCompletion(d12.uploadFence, d12.fenceEvent);
+		WaitForSingleObject(d12.fenceEvent, INFINITE);
+		fenceWaits++;
+	}
+
 	if(!d12.uploadOpen){
 		if(FAILED(d12.uploadAllocator->Reset()))
 			return 0;

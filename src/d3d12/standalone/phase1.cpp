@@ -224,6 +224,55 @@ main(int argc, char **argv)
 	rw::Raster *spriteRaster = rasterFromFile(imagePath);
 	rw::Texture *sprite = spriteRaster ? rw::Texture::create(spriteRaster) : nil;
 
+	// Im3D: a perspective triangle and a rotating cube, both in world space and
+	// both through the object pipeline. The cube's frame carries the rotation;
+	// the triangle passes nil, so it sits where its vertices are.
+	rw::Frame *cubeFrame = rw::Frame::create();
+	rw::V3d cubePos = { 1.2f, 0.0f, 5.0f };
+	cubeFrame->translate(&cubePos);
+
+	rw::d3d12::Im3DVertex triangle[3];
+	triangle[0].setX(-2.0f); triangle[0].setY(-1.0f); triangle[0].setZ(4.0f);
+	triangle[1].setX(-0.6f); triangle[1].setY(-1.0f); triangle[1].setZ(4.0f);
+	triangle[2].setX(-1.3f); triangle[2].setY( 1.2f); triangle[2].setZ(4.0f);
+	for(int k = 0; k < 3; k++){
+		triangle[k].setNormalX(0.0f); triangle[k].setNormalY(0.0f);
+		triangle[k].setNormalZ(-1.0f);
+		triangle[k].setU(0.0f); triangle[k].setV(0.0f);
+	}
+	triangle[0].setColor(230, 120, 90, 255);
+	triangle[1].setColor(120, 230, 90, 255);
+	triangle[2].setColor(90, 120, 230, 255);
+
+	// A unit cube, six faces of two triangles each, each face its own colour so
+	// a rotation can be read from a still frame.
+	rw::d3d12::Im3DVertex cube[36];
+	const float s = 1.0f;
+	const float corners[8][3] = {
+		{-s,-s,-s}, { s,-s,-s}, { s, s,-s}, {-s, s,-s},
+		{-s,-s, s}, { s,-s, s}, { s, s, s}, {-s, s, s},
+	};
+	const int faces[6][4] = {
+		{0,1,2,3}, {5,4,7,6}, {4,0,3,7}, {1,5,6,2}, {3,2,6,7}, {4,5,1,0},
+	};
+	const unsigned char faceColor[6][3] = {
+		{220,80,80}, {80,220,80}, {80,80,220},
+		{220,220,80}, {220,80,220}, {80,220,220},
+	};
+	int vi = 0;
+	for(int f = 0; f < 6; f++){
+		int order[6] = { faces[f][0], faces[f][1], faces[f][2],
+		                 faces[f][0], faces[f][2], faces[f][3] };
+		for(int k = 0; k < 6; k++){
+			int c = order[k];
+			rw::d3d12::Im3DVertex &v = cube[vi++];
+			v.setX(corners[c][0]); v.setY(corners[c][1]); v.setZ(corners[c][2]);
+			v.setNormalX(0.0f); v.setNormalY(0.0f); v.setNormalZ(0.0f);
+			v.setU(0.0f); v.setV(0.0f);
+			v.setColor(faceColor[f][0], faceColor[f][1], faceColor[f][2], 255);
+		}
+	}
+
 	// The colour the window is asked to clear to. A screenshot of a colour that
 	// is not white is the cheapest way to see that the clear value travelled.
 	rw::RGBA clearColour = rw::makeRGBA(24, 48, 96, 255);
@@ -242,6 +291,23 @@ main(int argc, char **argv)
 		cam->clear(&clearColour, rw::Camera::CLEARIMAGE|rw::Camera::CLEARZ);
 		cam->beginUpdate();
 
+		// The 3D half: depth tested, world space, untinted.
+		rw::SetRenderStatePtr(rw::TEXTURERASTER, nil);
+		rw::SetRenderState(rw::ALPHATESTFUNC, rw::ALPHAALWAYS);
+		rw::SetRenderState(rw::FOGENABLE, 0);
+		rw::im3d::Transform(triangle, 3, nil, rw::im3d::EVERYTHING);
+		rw::im3d::RenderPrimitive(rw::PRIMTYPETRILIST);
+		rw::im3d::End();
+
+		float angle = i*0.02f;
+		rw::V3d axis = { 0.35f, 1.0f, 0.2f };
+		cubeFrame->matrix.setIdentity();
+		cubeFrame->translate(&cubePos);
+		cubeFrame->rotate(&axis, angle);
+		rw::im3d::Transform(cube, 36, cubeFrame->getLTM(), rw::im3d::EVERYTHING);
+		rw::im3d::RenderPrimitive(rw::PRIMTYPETRILIST);
+		rw::im3d::End();
+
 		// A solid rectangle, no texture bound.
 		rw::SetRenderStatePtr(rw::TEXTURERASTER, nil);
 		rw::d3d12::Im2DVertex rect[4];
@@ -252,11 +318,12 @@ main(int argc, char **argv)
 		setVertex(rect[3], x0, y1, 0.0f, 0.0f, 230, 200, 120, 255);
 		rw::im2d::RenderPrimitive(rw::PRIMTYPETRIFAN, rect, 4);
 
-		// The sprite, from the texture loaded above.
+		// The sprite, from the texture loaded above, where it does not cover
+		// the cube.
 		if(sprite){
 			rw::SetRenderStatePtr(rw::TEXTURERASTER, sprite->raster);
 			rw::d3d12::Im2DVertex quad[4];
-			float sx = 200.0f, sy = 240.0f, sw = 420.0f, sh = 260.0f;
+			float sx = 20.0f, sy = 440.0f, sw = 240.0f, sh = 140.0f;
 			setVertex(quad[0], sx, sy, 0.0f, 0.0f, 255, 255, 255, 255);
 			setVertex(quad[1], sx+sw, sy, 1.0f, 0.0f, 255, 255, 255, 255);
 			setVertex(quad[2], sx+sw, sy+sh, 1.0f, 1.0f, 255, 255, 255, 255);
@@ -294,6 +361,9 @@ main(int argc, char **argv)
 	printf("draws: im2d primitive %llu, indexed %llu\n",
 	       (unsigned long long)rw::d3d12::callCounts[rw::d3d12::CALL_DEVICE_IM2DPRIMITIVE],
 	       (unsigned long long)rw::d3d12::callCounts[rw::d3d12::CALL_DEVICE_IM2DINDEXEDPRIMITIVE]);
+	printf("gpu: %llu draw calls, %llu triangles\n",
+	       (unsigned long long)rw::d3d12::drawCalls,
+	       (unsigned long long)rw::d3d12::drawnTriangles);
 
 	if(sprite)
 		sprite->destroy();	// destroys its raster with it

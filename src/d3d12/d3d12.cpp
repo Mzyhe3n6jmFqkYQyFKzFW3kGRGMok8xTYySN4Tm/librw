@@ -33,6 +33,9 @@ driverOpen(void *o, int32, int32)
 {
 	Driver *driver = engine->driver[PLATFORM_D3D12];
 
+	// The object pipeline is real now: geometries instance into a vertex and
+	// index buffer once, and every frame is draws.
+	driver->defaultPipeline = makeDefaultPipeline();
 	driver->rasterNativeOffset    = rasterNativeOffset;
 	driver->rasterCreate          = rasterCreate;
 	driver->rasterLock            = rasterLock;

@@ -210,6 +210,57 @@ Image *rasterToImage(Raster *raster);
 // into a BC resource instead of going through an Image.
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
 
+// Draw counters. One per DrawIndexedInstanced/DrawInstanced the backend makes,
+// and the triangles it asked for; the host prints them so a frame can be
+// accounted for without a profiler.
+extern uint64 drawCalls;
+extern uint64 drawnTriangles;
+
+// The per-geometry GPU data behind Geometry::instData.
+struct InstanceMesh
+{
+	uint32 startIndex;	// into the index buffer
+	uint32 numIndices;
+	uint32 minVert;		// base vertex of the mesh
+	uint32 numVertices;
+	int32 vertexAlpha;	// any vertex in the range has alpha below 255
+	Material *material;
+};
+
+struct InstanceDataHeader : rw::InstanceDataHeader
+{
+	uint32 serialNumber;
+	uint32 numMeshes;
+	uint32 totalNumVertex;
+	uint32 totalNumIndex;
+	bool32 strip;		// triangle strip, otherwise triangle list
+	uint32 stride;
+	ID3D12Resource *vertexBuffer;
+	ID3D12Resource *indexBuffer;
+	InstanceMesh *meshes;
+};
+
+// The D3D12 object pipeline: one vertex layout for the world and for Im3D,
+// because both fill the same Im3DVertex the Direct3D 9 path does.
+class ObjPipeline : public rw::ObjPipeline
+{
+public:
+	void init(void);
+	static ObjPipeline *create(void);
+
+	void (*instanceCB)(Geometry *geo, InstanceDataHeader *header, bool32 reinstance);
+	void (*uninstanceCB)(Geometry *geo, InstanceDataHeader *header);
+	void (*renderCB)(Atomic *atomic, InstanceDataHeader *header);
+};
+
+void defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance);
+void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
+void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
+ObjPipeline *makeDefaultPipeline(void);
+
+// Draws one instance header with the world matrix, for the game's renderer.
+void renderAtomic(Atomic *atomic);
+
 }
 }
 

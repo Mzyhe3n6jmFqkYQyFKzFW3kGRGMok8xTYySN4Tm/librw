@@ -67,6 +67,7 @@ add_library(librw
     d3d12/d3d12device.cpp
     d3d12/d3d12raster.cpp
     d3d12/d3d12im2d.cpp
+    d3d12/d3d12obj.cpp
     d3d12/d3d12impl.h
     d3d12/rwd3d12.h
 

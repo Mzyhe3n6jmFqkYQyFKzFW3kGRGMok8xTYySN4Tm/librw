@@ -62,6 +62,10 @@ struct DeviceState
 
 	ID3D12RootSignature *im2dRoot;
 	ID3D12PipelineState *im2dPSO;
+	ID3D12RootSignature *objRoot;
+	ID3D12PipelineState *objPSO;
+	ID3D12PipelineState *objPSOLine;
+	ID3D12PipelineState *objPSOPoint;
 	ID3D12Resource *whiteTexture;
 
 	ID3D12Resource *vertexRing;
@@ -162,6 +166,20 @@ bool32 im2dOpen(void);
 void im2dClose(void);
 void im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	const uint16 *indices, int32 numIndices);
+uint32 whiteSrvSlot(void);
+
+// The shared object side: root signature with a wrapping sampler, one PSO with
+// the Im3DVertex layout, Im3D and the default object pipeline.
+bool32 objOpen(void);
+void objClose(void);
+bool32 createRootSignature(bool32 clamp, ID3D12RootSignature **out);
+ID3D12Resource *createUploadRing(uint64 size, uint8 **mapped);
+void uploadVerticesRing(const void *vertices, int32 numVertices, uint32 stride,
+	uint32 *offset);
+void im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
+void im3dRenderPrimitive(PrimitiveType primType);
+void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);
+void im3dEnd(void);
 
 }
 }

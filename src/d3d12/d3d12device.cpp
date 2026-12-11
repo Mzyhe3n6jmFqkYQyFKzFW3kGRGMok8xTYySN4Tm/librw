@@ -197,6 +197,17 @@ reportValidation(void)
 				   msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION){
 					validationErrors++;
 					printf("d3d12 validation: %s\n", msg->pDescription);
+					// The window owns stdout on this platform; keep the first
+					// few messages somewhere a person can read them.
+					static int logged;
+					if(logged < 40){
+						logged++;
+						FILE *f = fopen("d3d12-device.txt", "a");
+						if(f){
+							fprintf(f, "validation: %s\n", msg->pDescription);
+							fclose(f);
+						}
+					}
 				}else if(msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING){
 					validationWarnings++;
 					printf("d3d12 validation warning: %s\n", msg->pDescription);
@@ -758,10 +769,66 @@ grabBackBuffer(uint8 *dst, int32 width, int32 height)
 // --- device entries ------------------------------------------------------
 
 static void
-beginUpdate(Camera *)
+beginUpdate(Camera *cam)
 {
 	recordCall(CALL_DEVICE_BEGINUPDATE);
 	beginFrame();
+	if(!d12.real || cam == nil || cam->getFrame() == nil)
+		return;
+
+	// The view and projection matrices, derived exactly as the Direct3D 9
+	// backend derives them: the engine's world is right handed and the D3D
+	// view space left handed, so X is flipped. Every object draw multiplies
+	// world by these two; keeping them identical to the Direct3D 9 values is
+	// what makes the same geometry land in the same place.
+	float view[16], proj[16];
+	Matrix inv;
+	Matrix::invert(&inv, cam->getFrame()->getLTM());
+	view[0]  = -inv.right.x;
+	view[1]  =  inv.right.y;
+	view[2]  =  inv.right.z;
+	view[3]  =  0.0f;
+	view[4]  = -inv.up.x;
+	view[5]  =  inv.up.y;
+	view[6]  =  inv.up.z;
+	view[7]  =  0.0f;
+	view[8]  = -inv.at.x;
+	view[9]  =  inv.at.y;
+	view[10] =  inv.at.z;
+	view[11] =  0.0f;
+	view[12] = -inv.pos.x;
+	view[13] =  inv.pos.y;
+	view[14] =  inv.pos.z;
+	view[15] =  1.0f;
+	memcpy(&cam->devView, view, sizeof(RawMatrix));
+
+	float32 invwx = 1.0f/cam->viewWindow.x;
+	float32 invwy = 1.0f/cam->viewWindow.y;
+	float32 invz = 1.0f/(cam->farPlane-cam->nearPlane);
+
+	proj[0] = invwx;
+	proj[1] = 0.0f;
+	proj[2] = 0.0f;
+	proj[3] = 0.0f;
+	proj[4] = 0.0f;
+	proj[5] = invwy;
+	proj[6] = 0.0f;
+	proj[7] = 0.0f;
+	proj[8] = cam->viewOffset.x*invwx;
+	proj[9] = cam->viewOffset.y*invwy;
+	proj[12] = -proj[8];
+	proj[13] = -proj[9];
+	if(cam->projection == Camera::PERSPECTIVE){
+		proj[10] = cam->farPlane*invz;
+		proj[11] = 1.0f;
+		proj[15] = 0.0f;
+	}else{
+		proj[10] = invz;
+		proj[11] = 0.0f;
+		proj[15] = 1.0f;
+	}
+	proj[14] = -cam->nearPlane*proj[10];
+	memcpy(&cam->devProj, proj, sizeof(RawMatrix));
 }
 
 static void
@@ -973,27 +1040,31 @@ im2DRenderIndexedPrimitive(PrimitiveType primType, void *vertices, int32 numVert
 }
 
 static void
-im3DTransform(void *, int32, Matrix *, uint32)
+im3DTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 {
 	recordCall(CALL_DEVICE_IM3DTRANSFORM);
+	im3dTransform(vertices, numVertices, world, flags);
 }
 
 static void
-im3DRenderPrimitive(PrimitiveType)
+im3DRenderPrimitive(PrimitiveType primType)
 {
 	recordCall(CALL_DEVICE_IM3DPRIMITIVE);
+	im3dRenderPrimitive(primType);
 }
 
 static void
-im3DRenderIndexedPrimitive(PrimitiveType, void *, int32)
+im3DRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices)
 {
 	recordCall(CALL_DEVICE_IM3DINDEXEDPRIMITIVE);
+	im3dRenderIndexedPrimitive(primType, indices, numIndices);
 }
 
 static void
 im3DEnd(void)
 {
 	recordCall(CALL_DEVICE_IM3DEND);
+	im3dEnd();
 }
 
 // --- lifetime ------------------------------------------------------------
@@ -1004,15 +1075,18 @@ releaseAll(void)
 	if(d12.real){
 		waitForUploads();
 		flushGpu();
+		objClose();
 		im2dClose();
 		FILE *f = fopen("d3d12-device.txt", "a");
 		if(f){
-			fprintf(f, "closed after %llu frames, %llu fence waits, validation %llu errors %llu warnings, last frame %.2f ms\n",
+			fprintf(f, "closed after %llu frames, %llu fence waits, validation %llu errors %llu warnings, last frame %.2f ms, %llu draws, %llu triangles\n",
 			        (unsigned long long)framesPresented,
 			        (unsigned long long)fenceWaits,
 			        (unsigned long long)validationErrors,
 			        (unsigned long long)validationWarnings,
-			        lastFrameMs);
+			        lastFrameMs,
+			        (unsigned long long)drawCalls,
+			        (unsigned long long)drawnTriangles);
 			fclose(f);
 		}
 	}
@@ -1173,7 +1247,7 @@ deviceSystem(DeviceReq req, void *arg, int32 n)
 		return 1;
 
 	case DEVICEINIT:
-		if(d12.real && !im2dOpen())
+		if(d12.real && (!im2dOpen() || !objOpen()))
 			return 0;
 		return 1;
 

@@ -117,10 +117,13 @@ compileShader(const char *entry, const char *target, ID3DBlob **blob)
 	return 1;
 }
 
-static bool32
-createRootSignature(void)
+bool32
+createRootSignature(bool32 clamp, ID3D12RootSignature **out)
 {
-	D3D12_ROOT_PARAMETER params[2];
+	// Three root parameters, shared by the 2D and the object pipelines: the 2D
+	// constant block, the texture table, and the object block. A shader reads
+	// the one it was written for and ignores the other.
+	D3D12_ROOT_PARAMETER params[3];
 	memset(params, 0, sizeof(params));
 
 	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -142,12 +145,21 @@ createRootSignature(void)
 	params[1].DescriptorTable.pDescriptorRanges = &range;
 	params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
+	params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	params[2].Constants.ShaderRegister = 1;
+	params[2].Constants.RegisterSpace = 0;
+	params[2].Constants.Num32BitValues = 32;
+	params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
 	D3D12_STATIC_SAMPLER_DESC sampler;
 	memset(&sampler, 0, sizeof(sampler));
 	sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-	sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-	sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-	sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	// The HUD draws sprites, which clamp at the edge; the world tiles its
+	// textures, so the two pipelines get the sampler each one needs.
+	sampler.AddressU = clamp ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP
+	                         : D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+	sampler.AddressV = sampler.AddressU;
+	sampler.AddressW = sampler.AddressU;
 	sampler.MipLODBias = 0.0f;
 	sampler.MaxAnisotropy = 1;
 	sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
@@ -160,7 +172,7 @@ createRootSignature(void)
 
 	D3D12_ROOT_SIGNATURE_DESC desc;
 	memset(&desc, 0, sizeof(desc));
-	desc.NumParameters = 2;
+	desc.NumParameters = 3;
 	desc.pParameters = params;
 	desc.NumStaticSamplers = 1;
 	desc.pStaticSamplers = &sampler;
@@ -177,7 +189,7 @@ createRootSignature(void)
 		return 0;
 	}
 	hr = d12.dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(),
-	                                  IID_PPV_ARGS(&d12.im2dRoot));
+	                                  IID_PPV_ARGS(out));
 	sig->Release();
 	return SUCCEEDED(hr);
 }
@@ -258,7 +270,7 @@ createPipeline(void)
 	return 1;
 }
 
-static ID3D12Resource*
+ID3D12Resource*
 createUploadRing(uint64 size, uint8 **mapped)
 {
 	D3D12_HEAP_PROPERTIES heap;
@@ -282,6 +294,28 @@ createUploadRing(uint64 size, uint8 **mapped)
 		return nil;
 	res->Map(0, nil, (void**)mapped);
 	return res;
+}
+
+// Copies vertex data into the frame's ring and returns where it landed. One
+// ring serves Im2D, Im3D and the object pipeline: the data is only read by the
+// command list that is submitted at the end of the frame, and the ring is reset
+// when that frame's fence has passed.
+void
+uploadVerticesRing(const void *vertices, int32 numVertices, uint32 stride,
+                   uint32 *offset)
+{
+	uint64 bytes = (uint64)numVertices*stride;
+	bytes = (bytes + 15) & ~15ULL;
+	if(d12.vertexUsed + bytes > VERTEX_RING_SIZE){
+		flushGpu();
+		beginFrame();
+		d12.vertexUsed = 0;
+	}
+	*offset = (uint32)d12.vertexUsed;
+	if(d12.frameOpen && d12.vertexPtr){
+		memcpy(d12.vertexPtr + *offset, vertices, (size_t)numVertices*stride);
+		d12.vertexUsed += bytes;
+	}
 }
 
 static bool32
@@ -339,12 +373,20 @@ createWhiteTexture(void)
 	return 1;
 }
 
+uint32
+whiteSrvSlot(void)
+{
+	if(whiteSlot == 0xFFFFFFFF)
+		createWhiteTexture();
+	return whiteSlot != 0xFFFFFFFF ? whiteSlot : 0;
+}
+
 bool32
 im2dOpen(void)
 {
 	if(!d12.real)
 		return 1;	// the counted path has nothing to create
-	if(!createRootSignature())
+	if(!createRootSignature(1, &d12.im2dRoot))
 		return 0;
 	if(!createPipeline())
 		return 0;
@@ -436,18 +478,8 @@ setConstants(void)
 static uint32
 uploadVertices(const Im2DVertex *vertices, int32 numVertices)
 {
-	uint64 bytes = (uint64)numVertices*sizeof(Im2DVertex);
-	bytes = (bytes + 15) & ~15ULL;
-	if(d12.vertexUsed + bytes > VERTEX_RING_SIZE){
-		flushGpu();
-		beginFrame();
-		d12.vertexUsed = 0;
-		if(!d12.frameOpen)
-			return 0;
-	}
-	uint32 offset = (uint32)d12.vertexUsed;
-	memcpy(d12.vertexPtr + offset, vertices, (size_t)numVertices*sizeof(Im2DVertex));
-	d12.vertexUsed += bytes;
+	uint32 offset = 0;
+	uploadVerticesRing(vertices, numVertices, sizeof(Im2DVertex), &offset);
 	return offset;
 }
 
@@ -508,6 +540,12 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 		return;
 	}
 
+	// Upload first: the ring may have to flush and start a new list, and a new
+	// list has no pipeline state bound.
+	uint32 offset = uploadVertices((const Im2DVertex*)vertices, numVertices);
+	if(!d12.frameOpen)
+		return;
+
 	d12.list->SetPipelineState(d12.im2dPSO);
 	d12.list->SetGraphicsRootSignature(d12.im2dRoot);
 	setConstants();
@@ -527,8 +565,7 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	d12.list->SetGraphicsRootDescriptorTable(1, srvGpu(srv));
 
 	D3D12_VERTEX_BUFFER_VIEW vb;
-	vb.BufferLocation = d12.vertexRing->GetGPUVirtualAddress()
-		+ uploadVertices((const Im2DVertex*)vertices, numVertices);
+	vb.BufferLocation = d12.vertexRing->GetGPUVirtualAddress() + offset;
 	vb.SizeInBytes = numVertices*sizeof(Im2DVertex);
 	vb.StrideInBytes = sizeof(Im2DVertex);
 	d12.list->IASetVertexBuffers(0, 1, &vb);
