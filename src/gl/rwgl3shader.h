@@ -59,6 +59,12 @@ struct Shader
 //	static Shader *fromStrings(const char *vsrc, const char *fsrc);
 	void use(void);
 	void destroy(void);
+
+	// A uniform this shader owns that the registry does not: the registry is a
+	// fixed size and nearly full, so a pipeline with its own uniforms asks for
+	// their locations by name instead of adding to it. Returns -1 when the
+	// program does not have it, which every glUniform call tolerates.
+	GLint location(const char *name) const;
 };
 
 extern Shader *currentShader;

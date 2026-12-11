@@ -348,6 +348,12 @@ Shader::use(void)
 	}
 }
 
+GLint
+Shader::location(const char *name) const
+{
+	return glGetUniformLocation(program, name);
+}
+
 void
 Shader::destroy(void)
 {
