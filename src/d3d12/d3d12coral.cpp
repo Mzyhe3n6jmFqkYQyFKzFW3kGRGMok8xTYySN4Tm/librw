@@ -1587,23 +1587,54 @@ float4 PSBlur(VSOut i) : SV_Target
 	return float4(c, 1.0);
 }
 
-// The resolve: exposure and bloom in linear light, the curve divided by its own
-// value at one so what the game drew as white stays white, then the display
-// encoding. Without the last line the frame is a linear scene shown on a
-// display-encoded buffer, which reads as a much darker picture. A tone of -1 is
-// the copy the LDR frame takes: the scene already holds display values, so it
-// is passed through untouched.
+// The curves themselves, on one value. The Direct3D 9 shader applies them per
+// channel, which moves a saturated colour's hue: ACES compresses the red of a
+// blue sky harder than its blue, and the ratio that comes out is cyan. The
+// curves are the same expressions; what changes here is that they are applied
+// to a luminance and the colour is rescaled, so the hue cannot move.
+float AcesY(float x)
+{
+	x = max(x, 0.0);
+	return saturate((x*(2.51*x + 0.03))/(x*(2.43*x + 0.59) + 0.14));
+}
+
+float ReinhardY(float x, float white)
+{
+	x = max(x, 0.0);
+	return saturate(x*(1.0 + x/(white*white))/(1.0 + x));
+}
+
+// Luminance and ratio: curve Y, scale the colour by curvedY/Y, then pull any
+// channel that is still over one back toward the curved luminance instead of
+// clipping it. The ratio between the channels - the hue - survives both steps.
+float3 HueCurve(float3 c)
+{
+	float Y = dot(c, float3(0.2126, 0.7152, 0.0722));
+	float curved;
+	if(params.z > 1.5)
+		curved = ReinhardY(Y, params.w)/ReinhardY(1.0, params.w);
+	else
+		curved = AcesY(Y)/AcesY(1.0);
+	float3 outC = c*(curved/max(Y, 1e-5));
+	float m = max(outC.r, max(outC.g, outC.b));
+	if(m > 1.0 && m > curved + 1e-5)
+		outC = curved + (outC - curved)*((1.0 - curved)/(m - curved));
+	return outC;
+}
+
+// The resolve: exposure and bloom in linear light, the hue-preserving curve,
+// then the display encoding. A tone of -1 is the copy the LDR frame takes: the
+// scene already holds display values, so it is passed through untouched.
 float4 PSTone(VSOut i) : SV_Target
 {
 	float3 c = hdrSrc.Sample(hdrSamp, i.uv).rgb*params.x +
 	           hdrBloom.Sample(hdrSamp, i.uv).rgb*params.y;
 	if(params.z < -0.5)
 		return float4(saturate(c), 1.0);
-	float3 aces = Aces(c)/Aces(1.0);
-	float3 reinhard = Reinhard(c, params.w)/Reinhard(1.0, params.w);
-	float3 curve = lerp(aces, reinhard, step(1.5, params.z));
+	float3 curve = HueCurve(c);
+	// Mode 0 is the engine's own frame: display values, no curve.
 	curve = lerp(saturate(c), curve, step(0.5, params.z));
-	return float4(pow(saturate(curve), 1.0/2.2), 1.0);
+	return float4(pow(max(curve, 0.0), 1.0/2.2), 1.0);
 }
 )";
 
