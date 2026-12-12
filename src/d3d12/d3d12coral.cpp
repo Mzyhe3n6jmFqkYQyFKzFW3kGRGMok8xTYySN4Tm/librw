@@ -1967,6 +1967,26 @@ hdrResolve(void)
 		return;
 	hdr.inScene = 0;
 
+	// The check that would have caught the Direct3D 9 bug on the day: the target
+	// the frame drew into at its end must be the one it drew into at its start.
+	// If a pass ever re-binds something else, this line says so.
+	{
+		static int32 logged;
+		if(logged < 2){
+			logged++;
+			FILE *f = fopen("d3d12-device.txt", "a");
+			if(f){
+				fprintf(f, "hdr target: scene begin %llu, scene end %llu, "
+				        "same %d, backbuffer %llu\n",
+				        (unsigned long long)hdr.sceneRTV.ptr,
+				        (unsigned long long)d12.sceneRTV.ptr,
+				        d12.sceneRTV.ptr == hdr.sceneRTV.ptr ? 1 : 0,
+				        (unsigned long long)d12.currentRTV.ptr);
+				fclose(f);
+			}
+		}
+	}
+
 	uint32 black = whiteSrvSlot();
 	float px = 1.0f/(float)hdr.bloomWidth;
 	float py = 1.0f/(float)hdr.bloomHeight;
