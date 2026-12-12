@@ -301,6 +301,83 @@ void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
 void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
 ObjPipeline *makeDefaultPipeline(void);
 
+// --- the shaded object pass ------------------------------------------------
+//
+// The lit pipeline Coral draws through. It is the same geometry as the default
+// pipeline - the same instance data, the same Im3DVertex - and a different
+// shader: one that takes the frame's sun, sky, shadow map and lamps and a
+// material's mapping instead of the prelight. The records below are the
+// Direct3D 12 backend's, field for field, because the game fills them from one
+// place (extras/coral_*.cpp) and a second layout is a second set of bugs.
+
+enum { CORAL_LIGHT_MAX = 16 };
+
+// Everything one frame's shader reads: cbuffer b1.
+struct ObjFrameLighting
+{
+	float sunDir[4];
+	float sunColor[4];
+	float skyTop[4];
+	float skyHorizon[4];
+	float ground[4];
+	float ambient[4];
+	float ambientC0[4];
+	float ambientC1[4];
+	float eye[4];
+	float misc[4];			// exposure, HDR target, daylight, debug view
+	float occlusion[4];		// x: sky visibility strength
+	float shadowRows[12];		// rows 0..2 of worldToShadow
+	float shadowDirection[4];
+	float shadowTexel[4];
+	float shadowDepth[4];
+	float shadowBias[4];
+	float nearRows[12];
+	float nearTexel[4];
+	float nearDepth[4];
+	float nearBias[4];
+	float lights[CORAL_LIGHT_MAX*16];
+	float lightParams[4];
+	float fogColor[4];
+	float fogData[4];
+};
+
+// One material's shading record: cbuffer b2.
+struct ObjMaterial
+{
+	float coralMat[4];		// metalness, roughness, lightmap strength, gloss
+	float coralFlags[4];
+	float matColour[4];
+	float normal[4];		// has a map, strength, tiling u, tiling v
+	float normalSize[4];
+	float maps[4];
+	float mapMisc[4];
+	float emissionParams[4];
+	float emissionColour[4];
+};
+
+enum ObjTextureSlot
+{
+	OBJTEX_ALBEDO,
+	OBJTEX_LIGHTMAP,
+	OBJTEX_GLOSS,
+	OBJTEX_NORMAL,
+	OBJTEX_PACKED,
+	OBJTEX_EMISSIVE,
+	OBJTEX_COUNT
+};
+
+// The shaded pass's lifetime: its shader, its layouts and its dummy textures.
+// The game calls this from Coral::CreatePipes and the close from DestroyPipes.
+void coralOpen(void);
+void coralClose(void);
+
+void objSetFrameLighting(const ObjFrameLighting *lighting);
+void objSetMaterial(const ObjMaterial *material);
+void objSetTexture(int32 slot, Raster *raster);
+bool32 objBeginAtomic(Atomic *atomic);
+void objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh);
+void objEndAtomic(void);
+
 // The Neo vehicle pipe: an object pipeline that draws the engine's lit pass with
 // the reflection this frame rendered. The game (NeoPipes) owns the pipeline and
 // its lifetime, and hands it the camera texture to sample.

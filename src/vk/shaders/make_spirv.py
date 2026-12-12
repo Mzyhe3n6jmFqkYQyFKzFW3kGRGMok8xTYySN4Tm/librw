@@ -47,6 +47,8 @@ SHADERS = [
     ("matfx", "PSMatFX", "ps_6_0", "matfx_ps"),
     ("neo", "VSNeo", "vs_6_0", "neo_vs"),
     ("neo", "PSNeo", "ps_6_0", "neo_ps"),
+    ("coral", "VSMain", "vs_6_0", "coral_vs"),
+    ("coral", "PSMain", "ps_6_0", "coral_ps"),
 ]
 
 
