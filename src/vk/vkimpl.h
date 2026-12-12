@@ -83,6 +83,10 @@ struct DeviceState
 	bool recorded;		// the command buffer is closed and not yet submitted
 	bool submitted;
 	bool swapchainValid;
+	// Which swap chain this frame is being drawn on. A frame that presents
+	// nothing is either a frame that drew nothing or a frame drawn against a
+	// target that was replaced underneath it, and the number says which.
+	uint32 swapchainGeneration;
 
 	VkInstance instance;
 	VkDebugUtilsMessengerEXT messenger;
@@ -135,9 +139,10 @@ struct DeviceState
 	VkExtent2D passExtent;
 	Raster *passRaster;
 
-	// The previous frame's window depth, for Coral's AO: the object draws inside
-	// the pass whose depth is an attachment, so the depth it reads is a copy
-	// taken after the world and before the HUD.
+	// The previous frame's window depth, for Coral's AO. The copy happens after
+	// the frame has been presented, in a submission of its own: the frame's own
+	// command buffer never writes an image its draws read, and the copy reads a
+	// depth that is finished rather than one being drawn into.
 	VkImage depthSnap;
 	VkDeviceMemory depthSnapMemory;
 	VkImageView depthSnapView;
@@ -147,6 +152,12 @@ struct DeviceState
 	// depth that exists.
 	bool32 depthValid[MAX_SWAPCHAIN_IMAGES];
 	bool32 depthSnapReady;
+	// The copy's own fence. Its command buffer is allocated per copy from the
+	// upload pool, so the only thing that has to be remembered is whether the
+	// previous copy is still running.
+	VkFence snapFence;
+	VkCommandBuffer snapCmd;
+	bool32 snapPending;
 
 	VkCommandPool pool;
 	VkCommandBuffer cmd[NUM_BUFFERS];

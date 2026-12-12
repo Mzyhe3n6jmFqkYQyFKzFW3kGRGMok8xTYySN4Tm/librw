@@ -337,6 +337,15 @@ coralTextureSet(void)
 	// The snapshot moves with the swap chain, so its view is read here, before
 	// the descriptor that names it is written.
 	depthMapView = (VkImageView)depthSnapshotView();
+	if(depthMapView == VK_NULL_HANDLE){
+		// A single line, once: an AO that is on in the file and reading the 1x1
+		// dummy is indistinguishable from one that is off in a dark frame.
+		static bool32 saidNoSnapshot;
+		if(!saidNoSnapshot){
+			saidNoSnapshot = 1;
+			logLine("coral ao: no depth snapshot for this frame yet; the AO term reads 1.0\n");
+		}
+	}
 	VkDescriptorSetAllocateInfo info;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;

@@ -496,7 +496,13 @@ makeRenderPass(bool32 loadWindow, bool32 offscreen, VkRenderPass *out)
 	attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
 	attachments[1].loadOp = loadWindow ? VK_ATTACHMENT_LOAD_OP_LOAD
 	                                   : VK_ATTACHMENT_LOAD_OP_CLEAR;
-	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	// Depth is stored in every pass, because both of its readers come after the
+	// pass that wrote it: the offscreen depth is the sun shadow map the shaded
+	// pass samples, and the window's depth is what the AO snapshot copies at the
+	// end of the frame. DONT_CARE would leave the image undefined the moment the
+	// pass ends, and a sampler that reads undefined depth reads zeros - a caster
+	// at the near plane covering the whole map, which unlights every surface.
+	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[1].stencilLoadOp = loadWindow ? VK_ATTACHMENT_LOAD_OP_LOAD
 	                                          : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -736,9 +742,11 @@ createSwapchain(void)
 	deviceInfo.width = (int32)extent.width;
 	deviceInfo.height = (int32)extent.height;
 
-	logLine("swap chain %ux%u, %u images, format %d colour space %d present %d\n",
+	logLine("swap chain %ux%u, %u images, format %d colour space %d present %d (generation %u)\n",
 	        extent.width, extent.height, vk.imageCount,
-	        (int)vk.colourFormat, (int)vk.colourSpace, (int)vk.presentMode);
+	        (int)vk.colourFormat, (int)vk.colourSpace, (int)vk.presentMode,
+	        vk.swapchainGeneration + 1);
+	vk.swapchainGeneration++;
 	vk.swapchainValid = true;
 	return 1;
 }
@@ -879,11 +887,6 @@ beginFrameFor(void)
 	}
 
 	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_UNDEFINED;
-
-	// The previous frame's depth becomes this frame's AO input before anything
-	// is drawn: a copy after the world would write an image the same submission
-	// has already read, which is the hazard that made the snapshot invalid.
-	captureDepthSnapshot();
 
 	vk.haveClearColour = false;
 	vk.clearDepth = false;
@@ -1166,16 +1169,189 @@ endWindowDepthRead(void)
 	                     0, 0, nil, 0, nil, 1, &b);
 }
 
+// A depth readback the bridge asked for, done after the frame is presented so
+// it never touches the frame's own command buffer.
+static Raster *pendingDepthReadback;
+
+void
+requestDepthReadback(Raster *cameraTexture)
+{
+	if(cameraTexture)
+		pendingDepthReadback = cameraTexture;
+}
+
+// The four texels, the clear value, and the deepest a caster could be: enough to
+// say whether the attachment holds geometry at all.
+static void
+runDepthReadback(void)
+{
+	Raster *raster = pendingDepthReadback;
+	pendingDepthReadback = nil;
+	if(!vk.real || raster == nil)
+		return;
+	RasterExt *ext = getRasterExt(raster);
+	if(ext == nil || ext->depthImage == VK_NULL_HANDLE)
+		return;
+	if(ext->depthLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		return;	// the pass has not finished with it
+
+	uint32 w = (uint32)ext->width, h = (uint32)ext->height;
+	if(w < 4 || h < 4)
+		return;
+	// Quarter, half, three quarters along each axis: the centre of the map and
+	// three points around it, so a map that is half empty is visible as such.
+	uint32 xs[4] = { w/4, 3*w/4, w/2, w/4 };
+	uint32 ys[4] = { h/4, h/4, h/2, 3*h/4 };
+	const uint64 bytes = 4*4;
+
+	VkBuffer staging;
+	VkDeviceMemory memory;
+	VkBufferCreateInfo buf;
+	memset(&buf, 0, sizeof(buf));
+	buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buf.size = bytes;
+	buf.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	buf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if(vkCreateBuffer(vk.dev, &buf, nil, &staging) != VK_SUCCESS)
+		return;
+	VkMemoryRequirements req;
+	vkGetBufferMemoryRequirements(vk.dev, staging, &req);
+	VkMemoryAllocateInfo alloc;
+	memset(&alloc, 0, sizeof(alloc));
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.allocationSize = req.size;
+	uint32 type = findMemoryType(req.memoryTypeBits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	alloc.memoryTypeIndex = type;
+	if(type == 0xFFFFFFFF || vkAllocateMemory(vk.dev, &alloc, nil, &memory) != VK_SUCCESS){
+		vkDestroyBuffer(vk.dev, staging, nil);
+		return;
+	}
+	vkBindBufferMemory(vk.dev, staging, memory, 0);
+
+	VkCommandBufferAllocateInfo cba;
+	memset(&cba, 0, sizeof(cba));
+	cba.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cba.commandPool = vk.uploadPool;
+	cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cba.commandBufferCount = 1;
+	VkCommandBuffer cmd;
+	if(vkAllocateCommandBuffers(vk.dev, &cba, &cmd) != VK_SUCCESS){
+		vkDestroyBuffer(vk.dev, staging, nil);
+		vkFreeMemory(vk.dev, memory, nil);
+		return;
+	}
+	VkCommandBufferBeginInfo begin;
+	memset(&begin, 0, sizeof(begin));
+	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cmd, &begin);
+	VkImageMemoryBarrier b;
+	memset(&b, 0, sizeof(b));
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = (VkImage)ext->depthImage;
+	b.subresourceRange.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	VkBufferImageCopy regions[4];
+	memset(regions, 0, sizeof(regions));
+	for(int i = 0; i < 4; i++){
+		regions[i].bufferOffset = (VkDeviceSize)(i*4);
+		regions[i].imageSubresource.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+		regions[i].imageSubresource.layerCount = 1;
+		regions[i].imageOffset = { (int32)xs[i], (int32)ys[i], 0 };
+		regions[i].imageExtent = { 1, 1, 1 };
+	}
+	vkCmdCopyImageToBuffer(cmd, (VkImage)ext->depthImage,
+	                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 4, regions);
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	vkEndCommandBuffer(cmd);
+	VkSubmitInfo submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers = &cmd;
+	if(vkQueueSubmit(vk.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS){
+		vkQueueWaitIdle(vk.queue);
+		void *mapped = nil;
+		if(vkMapMemory(vk.dev, memory, 0, bytes, 0, &mapped) == VK_SUCCESS){
+			float v[4];
+			memcpy(v, mapped, sizeof(v));
+			vkUnmapMemory(vk.dev, memory);
+			logLine("shadow depth readback %ux%u from the GPU: (q, q) %.3f, "
+			        "(3q, q) %.3f, (q/2, q/2) %.3f, (q, 3q) %.3f | clear is 1.000, "
+			        "near is 0.000\n", w, h, v[0], v[1], v[2], v[3]);
+		}
+	}
+	vkFreeCommandBuffers(vk.dev, vk.uploadPool, 1, &cmd);
+	vkDestroyBuffer(vk.dev, staging, nil);
+	vkFreeMemory(vk.dev, memory, nil);
+}
+
 void
 captureDepthSnapshot(void)
 {
-	if(!vk.real || !vk.frameOpen || vk.imageIndex >= vk.imageCount ||
+	if(!vk.real || vk.imageIndex >= vk.imageCount ||
 	   vk.depthSnap == VK_NULL_HANDLE || !vk.depthValid[vk.imageIndex])
 		return;
-	// The pass has to end: the depth is its attachment while it is open.
-	closePass();
-	VkCommandBuffer cmd = vk.cmd[vk.frame];
-	// to TRANSFER_SRC / TRANSFER_DST
+	// Two copies writing one image from two submissions is a race with nothing
+	// to order them, so the previous copy has to be finished first. It had a
+	// whole frame to finish, so this wait is the cheap kind.
+	if(vk.snapPending){
+		VkResult r = vkWaitForFences(vk.dev, 1, &vk.snapFence, VK_TRUE,
+		                             2000ull*1000*1000);
+		fenceWaits++;
+		if(r == VK_TIMEOUT){
+			logLine("the AO snapshot copy did not finish in 2s: treating the device as lost\n");
+			onDeviceLost((int32)r);
+			return;
+		}
+		vk.snapPending = false;
+	}
+	if(vk.depthSnapView == VK_NULL_HANDLE || vk.snapFence == VK_NULL_HANDLE)
+		return;
+
+	// One command buffer, reused: the fence above guarantees the previous
+	// submission that used it has finished. Allocated from the upload pool for
+	// the same reason the upload batch is: the frame's own buffer has been
+	// submitted and belongs to the GPU.
+	if(vk.snapCmd == VK_NULL_HANDLE){
+		VkCommandBufferAllocateInfo cba;
+		memset(&cba, 0, sizeof(cba));
+		cba.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+		cba.commandPool = vk.uploadPool;
+		cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cba.commandBufferCount = 1;
+		if(vkAllocateCommandBuffers(vk.dev, &cba, &vk.snapCmd) != VK_SUCCESS){
+			vk.snapCmd = VK_NULL_HANDLE;
+			return;
+		}
+	}
+	VkCommandBuffer cmd = vk.snapCmd;
+	vkResetCommandBuffer(cmd, 0);
+	VkCommandBufferBeginInfo begin;
+	memset(&begin, 0, sizeof(begin));
+	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if(vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS)
+		return;
+
+	// The window's depth, from the attachment layout the pass left it in, to a
+	// transfer source and back: the next frame that draws into this swap image
+	// opens its pass with the depth attachment layout.
 	VkImageMemoryBarrier b;
 	memset(&b, 0, sizeof(b));
 	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1191,16 +1367,15 @@ captureDepthSnapshot(void)
 	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
 	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+
 	b.oldLayout = vk.depthSnapLayout;
 	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	b.image = vk.depthSnap;
-	// The objects of this frame sampled the snapshot earlier in this same
-	// command buffer, so the copy writes an image that is still being read:
-	// that read is the dependency, not the top of the pipe.
 	b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
 	b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+
 	VkImageCopy copy;
 	memset(&copy, 0, sizeof(copy));
 	copy.srcSubresource.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
@@ -1212,7 +1387,7 @@ captureDepthSnapshot(void)
 	vkCmdCopyImage(cmd, vk.depth[vk.imageIndex],
 	               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.depthSnap,
 	               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-	// back: the window depth to an attachment, the snapshot to a sampled image
+
 	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	b.image = vk.depth[vk.imageIndex];
@@ -1222,6 +1397,7 @@ captureDepthSnapshot(void)
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
 	                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
 	                     0, 0, nil, 0, nil, 1, &b);
+
 	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	b.image = vk.depthSnap;
@@ -1230,6 +1406,24 @@ captureDepthSnapshot(void)
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
 	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 	                     0, 0, nil, 0, nil, 1, &b);
+
+	if(vkEndCommandBuffer(cmd) != VK_SUCCESS)
+		return;
+	VkSubmitInfo submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers = &cmd;
+	if(vkResetFences(vk.dev, 1, &vk.snapFence) == VK_SUCCESS &&
+	   vkQueueSubmit(vk.queue, 1, &submit, vk.snapFence) == VK_SUCCESS){
+		vk.snapPending = true;
+		static bool32 said;
+		if(!said){
+			said = 1;
+			logLine("coral ao: the first depth snapshot copy is running (%ux%u)\n",
+			        vk.depthSnapExtent.width, vk.depthSnapExtent.height);
+		}
+	}
 	vk.depthSnapLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	vk.depthSnapReady = 1;
 }
@@ -1427,6 +1621,32 @@ present(uint32 flags)
 		        (unsigned long long)validationWarnings,
 		        vk.textureSetsThisFrame, vk.textureSetFailures,
 		        vk.vertexRingResets, vk.constRingResets);
+	}
+
+	// Coral's AO reads the depth of the frame that just went to the window. The
+	// copy is a submission of its own, after the present, so the frame's command
+	// buffer never writes an image its own draws read.
+	if(vk.recorded)
+		captureDepthSnapshot();
+	runDepthReadback();
+
+	// One line per frame. A frame that presents an empty picture is either a frame
+	// that submitted no world draws or one drawn against a target that was
+	// replaced underneath it, and nothing else records which: the counters below
+	// are the difference, frame by frame.
+	{
+		static uint64 lastDraws;
+		static uint64 lastTriangles;
+		uint64 draws = drawCalls - lastDraws;
+		uint64 tris = drawnTriangles - lastTriangles;
+		lastDraws = drawCalls;
+		lastTriangles = drawnTriangles;
+		logLine("frame %llu: gen %u image %u slot %u extent %ux%u window %d "
+		        "draws %llu tris %llu snapshot %d\n",
+		        (unsigned long long)framesPresented, vk.swapchainGeneration,
+		        vk.imageIndex, vk.frame, vk.extent.width, vk.extent.height,
+		        vk.windowOpened ? 1 : 0, (unsigned long long)draws,
+		        (unsigned long long)tris, vk.depthSnapReady ? 1 : 0);
 	}
 
 	vk.frameOpen = false;
@@ -1926,6 +2146,10 @@ releaseAll(void)
 		if(vk.uploadPool){ vkDestroyCommandPool(vk.dev, vk.uploadPool, nil); vk.uploadPool = VK_NULL_HANDLE; }
 		if(vk.pool){ vkDestroyCommandPool(vk.dev, vk.pool, nil); vk.pool = VK_NULL_HANDLE; }
 		if(vk.uploadFence){ vkDestroyFence(vk.dev, vk.uploadFence, nil); vk.uploadFence = VK_NULL_HANDLE; }
+		if(vk.snapFence){ vkDestroyFence(vk.dev, vk.snapFence, nil); vk.snapFence = VK_NULL_HANDLE; }
+		vk.snapCmd = VK_NULL_HANDLE;
+		vk.snapPending = false;
+		vk.depthSnapReady = 0;
 		vk.uploadCmd = VK_NULL_HANDLE;
 		vk.uploadOpen = false;
 		vk.pendingStagingCount = 0;
@@ -2139,6 +2363,14 @@ openDevice(void *window, int32 width, int32 height)
 	uploadFenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
 	if(vkCreateFence(vk.dev, &uploadFenceInfo, nil, &vk.uploadFence) != VK_SUCCESS)
 		return 0;
+
+	// The AO snapshot copy's fence, for the same reason: a fence has to be
+	// created before the first copy can be submitted, and a copy that never
+	// submits is an AO that silently has no depth to read.
+	if(vkCreateFence(vk.dev, &uploadFenceInfo, nil, &vk.snapFence) != VK_SUCCESS)
+		return 0;
+	vk.snapPending = false;
+	vk.snapCmd = VK_NULL_HANDLE;
 
 	VkCommandBufferAllocateInfo cba;
 	memset(&cba, 0, sizeof(cba));

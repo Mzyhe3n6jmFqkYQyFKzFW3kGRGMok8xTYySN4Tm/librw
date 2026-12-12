@@ -380,6 +380,14 @@ void objSetShadowMap(Raster *cameraTexture);
 // the 2D, because the object draws inside the pass whose depth is an attachment.
 void captureDepthSnapshot(void);
 
+// Four texels of a camera texture's depth attachment, read back on the GPU and
+// printed: the centre and three others, with the clear value beside them. This
+// is the only direct answer to "does the shadow map's depth attachment hold the
+// casters, or the clear value" - the CPU probe reads the colour image, which is
+// a different resource, and a frame with no shadow cannot tell the two apart.
+// Debug only: it waits for the device once.
+void requestDepthReadback(Raster *cameraTexture);
+
 void objSetFrameLighting(const ObjFrameLighting *lighting);
 void objSetMaterial(const ObjMaterial *material);
 void objSetTexture(int32 slot, Raster *raster);
