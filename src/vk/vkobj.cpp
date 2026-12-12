@@ -681,6 +681,20 @@ casterVertexPass(bool32 on)
 	vk.casterVertexPass = on ? 1 : 0;
 }
 
+// The colour pass's alpha test, at runtime: one launch can then photograph the
+// same fronds with the cut-out on and off, which is the only comparison that
+// isolates the test from the scene.
+static bool32 coralAlphaCutOn = 1;
+
+void
+objSetAlphaCut(bool32 on)
+{
+	coralAlphaCutOn = on ? 1 : 0;
+}
+
+bool32
+objAlphaCutEnabled(void) { return coralAlphaCutOn; }
+
 uint64
 casterRingBytes(void) { return vk.casterRing.used; }
 

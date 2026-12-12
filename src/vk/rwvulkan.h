@@ -403,6 +403,14 @@ uint64 casterRingBytes(void);
 uint64 casterRingCapacity(void);
 uint64 casterRingOverflows(void);
 
+// The shaded pass's alpha test at runtime: a leaf card is discarded below 0x80
+// with blending off and depth write on when this is on, and drawn the old way
+// (blended over whatever is behind it) when it is off. One launch can then
+// photograph the same fronds both ways, which is the only pair that separates
+// the test from the scene.
+void objSetAlphaCut(bool32 on);
+bool32 objAlphaCutEnabled(void);
+
 // The alpha test a draw uses. The caster pass in CoralShadow draws a leaf
 // billboard through this pipeline, and without a reference the whole quad casts
 // a lid instead of a leaf, so the pass needs to say what the reference is.

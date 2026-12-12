@@ -78,6 +78,31 @@ def main():
         raise SystemExit("could not find the clip position assignment")
     body = body.replace(old, new, 1)
 
+    # The alpha test, which Vulkan has no fixed-function state for. Direct3D's
+    # alpha test is a piece of render state; here the same rule - discard below
+    # a material's reference - has to be a line in the shader. It lives in this
+    # script and not in the Direct3D 12 source because the pipeline state that
+    # drives it is Vulkan's own: the object block's `alphaParams` is filled by
+    # vkcoral.cpp for a material whose raster carries an alpha channel, and the
+    # same draw is given a pipeline with blending off and depth write on. Used
+    # for leaf cards, which otherwise blend their transparent texels (usually
+    # black) over the sky and leave the hard dark outline the user reported.
+    old = "cbuffer Object : register(b0)"
+    if old not in body:
+        raise SystemExit("could not find the object cbuffer")
+    body = body.replace("cbuffer Object : register(b0)\n{",
+                        "cbuffer Object : register(b0)\n{\n"
+                        "\t// x: 1 when this draw is alpha-tested, y: the reference\n"
+                        "\tfloat4 alphaParams;\n", 1)
+    old = "\tfloat3 V = normalize(eye.xyz - input.worldPos);"
+    if old not in body:
+        raise SystemExit("could not find the view vector")
+    body = body.replace(
+        old,
+        "\t// The alpha test: a leaf's transparent texel is not a dark leaf.\n"
+        "\tif(alphaParams.x > 0.5 && alpha < alphaParams.y)\n"
+        "\t\tdiscard;\n\n" + old, 1)
+
     text = HEADER + body + "\n" + FOOTER
 
     if "--check" in sys.argv:

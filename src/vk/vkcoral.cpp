@@ -66,11 +66,18 @@ static Raster *textures[OBJTEX_COUNT];
 static Raster *shadowMapRaster;
 static VkImageView depthMapView;
 
-// The atomic being drawn: its transform and its world matrix, cbuffer b0.
+// The atomic being drawn: its transform and its world matrix, and the alpha
+// test this draw carries, cbuffer b0. The test is Vulkan's own line in the
+// shader (see make_coral.py): a material whose raster carries an alpha channel
+// is discarded below 0x80 and drawn with blending off and depth write on, which
+// is what a leaf card needs - the transparent texels of a frond must not be
+// blended over the sky (the hard dark outline) and must not write depth over the
+// wall behind them.
 struct CoralObject
 {
 	float transform[16];
 	float world[16];
+	float alphaParams[4];
 };
 
 static bool32 atomicOpen;
@@ -82,6 +89,7 @@ struct CoralPipe
 	uint32 dstBlend;
 	uint32 zWrite;
 	uint32 topology;	// list or strip: the map is drawn both ways
+	uint32 alphaCut;	// a leaf card: discard below the reference, no blend
 	VkPipeline pipeline;
 };
 
@@ -138,7 +146,8 @@ coralRefuse(const char *why)
 uint64 coralRefusedDraws(void) { return coralRefusals; }
 
 static VkPipeline
-createCoralPipeline(uint32 srcBlend, uint32 dstBlend, uint32 zWrite, uint32 topology)
+createCoralPipeline(uint32 srcBlend, uint32 dstBlend, uint32 zWrite, uint32 topology,
+                    uint32 alphaCut)
 {
 	VkPipelineShaderStageCreateInfo stages[2];
 	memset(stages, 0, sizeof(stages));
@@ -214,13 +223,17 @@ createCoralPipeline(uint32 srcBlend, uint32 dstBlend, uint32 zWrite, uint32 topo
 	memset(&depth, 0, sizeof(depth));
 	depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 	depth.depthTestEnable = VK_TRUE;
-	depth.depthWriteEnable = zWrite ? VK_TRUE : VK_FALSE;
+	// An alpha-tested draw writes depth whatever the state cache said: its
+	// fragments are the material's own, and the texture around them is gone.
+	depth.depthWriteEnable = (zWrite || alphaCut) ? VK_TRUE : VK_FALSE;
 	depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
 	depth.stencilTestEnable = VK_FALSE;
 
 	VkPipelineColorBlendAttachmentState blend;
 	memset(&blend, 0, sizeof(blend));
-	blend.blendEnable = VK_TRUE;
+	// A cut-out is opaque where it survives the test: blending its fringe is
+	// what darkens it against the sky.
+	blend.blendEnable = alphaCut ? VK_FALSE : VK_TRUE;
 	blend.srcColorBlendFactor = blendFactor(srcBlend);
 	blend.dstColorBlendFactor = blendFactor(dstBlend);
 	blend.colorBlendOp = VK_BLEND_OP_ADD;
@@ -271,14 +284,15 @@ createCoralPipeline(uint32 srcBlend, uint32 dstBlend, uint32 zWrite, uint32 topo
 }
 
 static VkPipeline
-coralPipeline(uint32 topology)
+coralPipeline(uint32 topology, uint32 alphaCut)
 {
 	uint32 src = (uint32)stateCache.srcBlend;
 	uint32 dst = (uint32)stateCache.destBlend;
 	uint32 zWrite = stateCache.zWrite != 0;
 	for(uint32 i = 0; i < numCoralPipes; i++)
 		if(coralPipes[i].srcBlend == src && coralPipes[i].dstBlend == dst &&
-		   coralPipes[i].zWrite == zWrite && coralPipes[i].topology == topology)
+		   coralPipes[i].zWrite == zWrite && coralPipes[i].topology == topology &&
+		   coralPipes[i].alphaCut == alphaCut)
 			return coralPipes[i].pipeline;
 	if(numCoralPipes >= CORAL_PIPE_MAX){
 		// The table is full: this draw reuses another state's pipeline, which
@@ -286,7 +300,7 @@ coralPipeline(uint32 topology)
 		coralRefuse("the pipeline table is full");
 		return coralPipes[0].pipeline;
 	}
-	VkPipeline pipeline = createCoralPipeline(src, dst, zWrite, topology);
+	VkPipeline pipeline = createCoralPipeline(src, dst, zWrite, topology, alphaCut);
 	if(pipeline == VK_NULL_HANDLE){
 		coralRefuse("vkCreateGraphicsPipelines returned nothing");
 		return VK_NULL_HANDLE;
@@ -295,6 +309,7 @@ coralPipeline(uint32 topology)
 	coralPipes[numCoralPipes].dstBlend = dst;
 	coralPipes[numCoralPipes].zWrite = zWrite;
 	coralPipes[numCoralPipes].topology = topology;
+	coralPipes[numCoralPipes].alphaCut = alphaCut;
 	coralPipes[numCoralPipes].pipeline = pipeline;
 	numCoralPipes++;
 	return pipeline;
@@ -479,9 +494,9 @@ coralTextureSet(void)
 }
 
 static bool32
-bindCoral(uint32 topology)
+bindCoral(uint32 topology, uint32 alphaCut)
 {
-	VkPipeline pipeline = coralPipeline(topology);
+	VkPipeline pipeline = coralPipeline(topology, alphaCut);
 	if(pipeline == VK_NULL_HANDLE){
 		coralRefuse("no pipeline for this blend and depth state");
 		return 0;
@@ -587,7 +602,18 @@ objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh)
 {
 	if(!atomicOpen || header == nil || mesh == nil)
 		return;
-	if(!bindCoral(header->strip ? 1 : 0))
+	// The alpha test this mesh carries: a material whose albedo raster has an
+	// alpha channel is a cut-out. It is the same predicate the caster pass uses
+	// (BC1 blocks always carry a one-bit mask; 32-bit with alpha says so), so the
+	// leaf that casts a leaf's shadow is the leaf that is cut out here.
+	Raster *albedo = textures[OBJTEX_ALBEDO];
+	uint32 alphaCut = objAlphaCutEnabled() && albedo != nil &&
+	                  objCasterHasAlpha(albedo) ? 1 : 0;
+	objectConstants.alphaParams[0] = alphaCut ? 1.0f : 0.0f;
+	objectConstants.alphaParams[1] = alphaCut ? 0x80 / 255.0f : 0.0f;
+	objectConstants.alphaParams[2] = 0.0f;
+	objectConstants.alphaParams[3] = 0.0f;
+	if(!bindCoral(header->strip ? 1 : 0, alphaCut))
 		return;
 
 	VkDeviceSize vertexOffset = 0;
