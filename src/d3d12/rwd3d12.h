@@ -30,7 +30,7 @@ struct EngineOpenParams
 namespace d3d12 {
 
 void registerPlatformPlugins(void);
-
+void initMatFX(void);
 extern Device renderdevice;
 
 // What the device is, in the words of whatever adapter answered. The log line

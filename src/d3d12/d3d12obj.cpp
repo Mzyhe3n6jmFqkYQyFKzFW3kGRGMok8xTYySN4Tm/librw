@@ -23,6 +23,8 @@
 #include "../rwpipeline.h"
 #include "../rwobjects.h"
 #include "../rwengine.h"
+#include "../rwanim.h"
+#include "../rwplugins.h"
 
 #include "rwd3d12.h"
 
@@ -980,6 +982,51 @@ makeDefaultPipeline(void)
 	pipe->uninstanceCB = defaultUninstanceCB;
 	pipe->renderCB = defaultRenderCB;
 	return pipe;
+}
+
+// --- MatFX ---------------------------------------------------------------
+//
+// MatFX::enableEffects points an atomic at matFXGlobals.pipelines[platform]. A
+// platform that registers nothing leaves the dummy pipeline in that slot, and
+// the dummy draws nothing at all - which is a whole vehicle body missing, not a
+// shading difference. Registering the object pipeline is the whole of the
+// first half: the atomic is drawn with its own texture and the world's lights.
+// The environment map is the second half and is not sampled yet.
+rw::ObjPipeline*
+makeMatFXPipeline(void)
+{
+	ObjPipeline *pipe = ObjPipeline::create();
+	pipe->instanceCB = defaultInstanceCB;
+	pipe->uninstanceCB = defaultUninstanceCB;
+	pipe->renderCB = defaultRenderCB;
+	pipe->pluginID = ID_MATFX;
+	pipe->pluginData = 0;
+	return pipe;
+}
+
+static void*
+matfxOpen(void *o, int32, int32)
+{
+	matFXGlobals.pipelines[PLATFORM_D3D12] = makeMatFXPipeline();
+	return o;
+}
+
+static void*
+matfxClose(void *o, int32, int32)
+{
+	rw::ObjPipeline *pipe = matFXGlobals.pipelines[PLATFORM_D3D12];
+	if(pipe != nil && pipe != matFXGlobals.dummypipe){
+		pipe->destroy();
+		matFXGlobals.pipelines[PLATFORM_D3D12] = nil;
+	}
+	return o;
+}
+
+void
+initMatFX(void)
+{
+	Driver::registerPlugin(PLATFORM_D3D12, 0, ID_MATFX, matfxOpen,
+	                       matfxClose);
 }
 
 bool32
