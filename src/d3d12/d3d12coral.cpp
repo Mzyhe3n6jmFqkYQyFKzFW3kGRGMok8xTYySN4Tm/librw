@@ -1620,10 +1620,15 @@ float3 HueCurve(float3 c)
 {
 	float m = max(c.r, max(c.g, c.b));
 	float curved;
+	// Normalised at the white point, not at one: white is the light that should
+	// read as white, and at noon the sun is several times a white surface. The
+	// Direct3D 9 resolve precomputes these reciprocals on the CPU; here the pass
+	// has the arithmetic slots to evaluate them, and the value must be the same
+	// one, or the two halves settle at different exposure.
 	if(params.z > 1.5)
-		curved = ReinhardY(m, params.w)/ReinhardY(1.0, params.w);
+		curved = ReinhardY(m, params.w)/ReinhardY(params.w, params.w);
 	else
-		curved = AcesY(m)/AcesY(1.0);
+		curved = AcesY(m)/AcesY(params.w);
 	return c*(curved/max(m, 1e-5));
 }
 
