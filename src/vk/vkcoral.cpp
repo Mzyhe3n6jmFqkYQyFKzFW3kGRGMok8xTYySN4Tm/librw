@@ -327,7 +327,19 @@ objCasterHasAlpha(Raster *raster)
 	if(raster == nil)
 		return 0;
 	RasterExt *ext = getRasterExt(raster);
-	return ext != nil && ext->hasAlpha;
+	if(ext == nil)
+		return 0;
+	// A BC1 block always carries a one-bit mask, and 32-bit with alpha says so in
+	// its format bits; together these are the textures the town's leaf cards use.
+	// A texture encoded fully opaque reads alpha 1.0 and casts nothing extra.
+	if((raster->format & 0xF00) == Raster::C8888)
+		return 1;
+	if(ext->format == VK_FORMAT_BC1_RGBA_UNORM_BLOCK ||
+	   ext->format == VK_FORMAT_BC1_RGB_UNORM_BLOCK ||
+	   ext->format == VK_FORMAT_BC1_RGBA_SRGB_BLOCK ||
+	   ext->format == VK_FORMAT_BC1_RGB_SRGB_BLOCK)
+		return 1;
+	return ext->hasAlpha;
 }
 
 // --- drawing -------------------------------------------------------------
