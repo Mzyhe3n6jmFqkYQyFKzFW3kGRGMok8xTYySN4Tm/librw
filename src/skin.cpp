@@ -19,6 +19,7 @@
 #include "gl/rwwdgl.h"
 #include "gl/rwgl3.h"
 #include "gl/rwgl3plg.h"
+#include "d3d12/rwd3d12.h"
 
 #define PLUGIN_ID ID_SKIN
 
@@ -371,6 +372,7 @@ registerSkinPlugin(void)
 	xbox::initSkin();
 	d3d8::initSkin();
 	d3d9::initSkin();
+	d3d12::initSkin();
 	wdgl::initSkin();
 	gl3::initSkin();
 

@@ -260,6 +260,39 @@ void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
 void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
 ObjPipeline *makeDefaultPipeline(void);
 
+// A ring offset that means "draw the geometry's own vertex buffer": a real ring
+// offset of zero is a valid answer from skinUploadMesh, so zero cannot be the
+// sentinel.
+enum { NO_RING_OFFSET = 0xFFFFFFFF };
+
+// The default object pass, split so a mesh whose vertices are somewhere other
+// than the geometry's vertex buffer - the skinned path puts them in the frame's
+// ring - is drawn by exactly the same program, lights and material as the rest
+// of the geometry. begin once per atomic, draw each mesh, and pass NO_RING_OFFSET
+// for a mesh that has not moved.
+bool32 defaultBeginAtomic(Atomic *atomic, InstanceDataHeader *header);
+void defaultDrawMeshAt(InstanceDataHeader *header, InstanceMesh *mesh,
+	uint32 ringOffset);
+
+// --- skinning -------------------------------------------------------------
+//
+// A skinned atomic carries weights and bone indices for a palette the Direct3D
+// 9 backend applies in a vertex shader. This backend has no palette program: the
+// mesh is deformed on the CPU and uploaded in the stock vertex layout, so a ped
+// is lit, textured and blended by the very program the world is. The palette is
+// composed the way d3d9skin.cpp composes it, so the two backends bend a mesh the
+// same way; only the side of the bus the multiply happens on differs.
+//
+// skinBeginAtomic composes one atomic's palette; skinUploadMesh deforms one mesh
+// and returns where its vertices are in the ring. False from either means there
+// is nothing to deform and the caller draws the mesh as it stands.
+bool32 skinBeginAtomic(Atomic *atomic, InstanceDataHeader *header);
+bool32 skinUploadMesh(InstanceMesh *mesh, uint32 *ringOffset);
+// The backend's own skinned callback: deform, then draw through the default
+// object pass. Coral's side keeps its own callback and shades the same vertices.
+void skinRenderCB(Atomic *atomic, InstanceDataHeader *header);
+void initSkin(void);
+
 // --- the shaded object pass ------------------------------------------------
 //
 // The lit pipeline the game's Coral side draws through. It is the same geometry
@@ -349,6 +382,11 @@ void objSetTexture(int32 slot, Raster *raster);
 // False when the atomic has no geometry to draw.
 bool32 objBeginAtomic(Atomic *atomic);
 void objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh);
+// The same draw for a mesh whose vertices are in the frame's ring at
+// `ringOffset`, which is where the skinned path leaves them. Must follow
+// objBeginAtomic, exactly like objDrawMesh.
+void objDrawMeshAt(InstanceDataHeader *header, InstanceMesh *mesh,
+	uint32 ringOffset);
 void objEndAtomic(void);
 
 // --- the sun shadow map ----------------------------------------------------

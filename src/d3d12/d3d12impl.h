@@ -71,8 +71,10 @@ struct DeviceState
 	ID3D12DescriptorHeap *samplerHeap;
 
 	ID3D12RootSignature *im2dRoot;
-	ID3D12PipelineState *im2dPSO;
-	ID3D12PipelineState *im2dPSOAdd;
+	// D3D12 bakes the blend factors and the depth test/write into the pipeline
+	// state, so the 2D path keeps a cache keyed on exactly that; the count is
+	// also the "is the 2D path open" flag.
+	bool32 im2dReady;
 	ID3D12RootSignature *objRoot;
 	ID3D12PipelineState *objPSO;
 	ID3D12PipelineState *objPSOLine;

@@ -202,16 +202,100 @@ createRootSignature(bool32 clamp, ID3D12RootSignature **out)
 	return SUCCEEDED(hr);
 }
 
-static bool32
-createPipeline(void)
+// The 2D path's pipeline is its state. Direct3D 12 bakes the blend factors and
+// the depth test and write into the pipeline state, so the handful of
+// combinations a frame asks for is a handful of states, keyed on exactly what
+// the engine asked. Two of those combinations are not decoration.
+//
+// The radar's disc is cut by an Im2D draw with SRCBLEND ZERO, DESTBLEND ONE and
+// the depth write on: no colour is written, the four corners get the near
+// depth, and the map tiles drawn after it are tested against that. With no
+// depth on this path the mask did nothing and the map bled out of the ring as a
+// square. A wrong compare shows it too: less-or-equal keeps the ring and cuts
+// the tiles (the mask is at NearScreenZ, the tiles at NearScreenZ + 0.0001f, the
+// ring at NearScreenZ), a strict test cuts the ring as well, and no depth at all
+// leaves the square.
+//
+// ZERO/SRC_COLOR is the multiply Neo's reflection compositing asks for.
+struct Im2DKey
 {
-	ID3DBlob *vs = nil, *ps = nil;
-	if(!compileShader("VSMain", "vs_5_1", &vs))
-		return 0;
-	if(!compileShader("PSMain", "ps_5_1", &ps)){
-		vs->Release();
-		return 0;
+	uint32 topology;	// D3D12_PRIMITIVE_TOPOLOGY_TYPE
+	uint32 srcBlend;
+	uint32 dstBlend;
+	uint32 zTest;
+	uint32 zWrite;
+	uint32 ldr;	// the display target, not the float scene target
+};
+
+enum { IM2D_PIPE_MAX = 48 };
+
+static Im2DKey im2dKeys[IM2D_PIPE_MAX];
+static ID3D12PipelineState *im2dPipes[IM2D_PIPE_MAX];
+static uint32 im2dPipeCount;
+static ID3DBlob *im2dVSBlob;
+static ID3DBlob *im2dPSBlob;
+
+// The engine's blend enum is mapped exactly as the Direct3D 9 backend maps it,
+// entry for entry, because a value that means one thing there must mean the
+// same thing here.
+static D3D12_BLEND
+blendFor(int32 blend)
+{
+	static const D3D12_BLEND map[] = {
+		D3D12_BLEND_ZERO,	// actually invalid
+		D3D12_BLEND_ZERO,
+		D3D12_BLEND_ONE,
+		D3D12_BLEND_SRC_COLOR,
+		D3D12_BLEND_INV_SRC_COLOR,
+		D3D12_BLEND_SRC_ALPHA,
+		D3D12_BLEND_INV_SRC_ALPHA,
+		D3D12_BLEND_DEST_ALPHA,
+		D3D12_BLEND_INV_DEST_ALPHA,
+		D3D12_BLEND_DEST_COLOR,
+		D3D12_BLEND_INV_DEST_COLOR,
+		D3D12_BLEND_SRC_ALPHA_SAT
+	};
+	if(blend < 0 || blend >= (int32)nelem(map))
+		return D3D12_BLEND_SRC_ALPHA;
+	return map[blend];
+}
+
+// The alpha slot accepts no colour-operating factor (CreateBlendState rejects
+// SRC_COLOR, INV_SRC_COLOR, DEST_COLOR and INV_DEST_COLOR there), so a factor
+// that is about colour is given its alpha counterpart. The 2D draws that use
+// those are colour composites - Neo's multiply - where the alpha channel is not
+// part of the picture.
+static D3D12_BLEND
+blendForAlpha(int32 blend)
+{
+	switch(blend){
+	case BLENDSRCCOLOR: return D3D12_BLEND_SRC_ALPHA;
+	case BLENDINVSRCCOLOR: return D3D12_BLEND_INV_SRC_ALPHA;
+	case BLENDDESTCOLOR: return D3D12_BLEND_DEST_ALPHA;
+	case BLENDINVDESTCOLOR: return D3D12_BLEND_INV_DEST_ALPHA;
 	}
+	return blendFor(blend);
+}
+
+static D3D12_PRIMITIVE_TOPOLOGY_TYPE
+topologyTypeFor(D3D12_PRIMITIVE_TOPOLOGY topology)
+{
+	switch(topology){
+	case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+	case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+		return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+	case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
+		return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+	default:
+		return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	}
+}
+
+static bool32
+createPipelineFor(const Im2DKey *key)
+{
+	if(im2dVSBlob == nil || im2dPSBlob == nil)
+		return 0;
 
 	D3D12_INPUT_ELEMENT_DESC layout[3] = {
 		{ "POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
@@ -225,13 +309,14 @@ createPipeline(void)
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC pso;
 	memset(&pso, 0, sizeof(pso));
 	pso.pRootSignature = d12.im2dRoot;
-	pso.VS.pShaderBytecode = vs->GetBufferPointer();
-	pso.VS.BytecodeLength = vs->GetBufferSize();
-	pso.PS.pShaderBytecode = ps->GetBufferPointer();
-	pso.PS.BytecodeLength = ps->GetBufferSize();
+	pso.VS.pShaderBytecode = im2dVSBlob->GetBufferPointer();
+	pso.VS.BytecodeLength = im2dVSBlob->GetBufferSize();
+	pso.PS.pShaderBytecode = im2dPSBlob->GetBufferPointer();
+	pso.PS.BytecodeLength = im2dPSBlob->GetBufferSize();
 	pso.InputLayout.pInputElementDescs = layout;
 	pso.InputLayout.NumElements = 3;
-	pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+	pso.PrimitiveTopologyType =
+		(D3D12_PRIMITIVE_TOPOLOGY_TYPE)key->topology;
 
 	pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
 	pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -243,50 +328,100 @@ createPipeline(void)
 	pso.RasterizerState.MultisampleEnable = FALSE;
 	pso.RasterizerState.AntialiasedLineEnable = FALSE;
 
-	// Source alpha over the destination, which is what every 2D draw in the
-	// game asks for. A draw that wants another blend still gets this one.
+	D3D12_BLEND src = blendFor((int32)key->srcBlend);
+	D3D12_BLEND dst = blendFor((int32)key->dstBlend);
 	pso.BlendState.RenderTarget[0].BlendEnable = TRUE;
 	pso.BlendState.RenderTarget[0].LogicOpEnable = FALSE;
-	pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
-	pso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+	pso.BlendState.RenderTarget[0].SrcBlend = src;
+	pso.BlendState.RenderTarget[0].DestBlend = dst;
 	pso.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-	pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-	pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+	// Alpha follows the colour pair, as it does on Direct3D 9 where one pair
+	// drives both unless separate alpha blending is asked for. ZERO/ONE is
+	// therefore "no colour and no alpha", which is what makes the radar's mask
+	// a depth-only draw.
+	pso.BlendState.RenderTarget[0].SrcBlendAlpha =
+		blendForAlpha((int32)key->srcBlend);
+	pso.BlendState.RenderTarget[0].DestBlendAlpha =
+		blendForAlpha((int32)key->dstBlend);
 	pso.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
 	pso.BlendState.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_NOOP;
 	pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 
-	pso.DepthStencilState.DepthEnable = FALSE;
-	pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-	pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+	// A depth write needs the test enabled, which is what Direct3D 9 does too:
+	// its device switches ZENABLE on and the function to ALWAYS when a caller
+	// asks to write depth without testing. The test is less-or-equal, as there.
+	pso.DepthStencilState.DepthEnable = (key->zTest || key->zWrite) ? TRUE : FALSE;
+	pso.DepthStencilState.DepthWriteMask = key->zWrite ?
+		D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+	pso.DepthStencilState.DepthFunc = key->zTest ?
+		D3D12_COMPARISON_FUNC_LESS_EQUAL : D3D12_COMPARISON_FUNC_ALWAYS;
 	pso.DepthStencilState.StencilEnable = FALSE;
 
 	pso.SampleMask = UINT_MAX;
-	pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 	pso.NumRenderTargets = 1;
-	pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	// The 2D path draws into the float scene target until the resolve and onto
+	// the display target after it (the HUD is drawn after the resolve), so the
+	// format is part of the key.
+	pso.RTVFormats[0] = key->ldr ? DXGI_FORMAT_B8G8R8A8_UNORM :
+	                               DXGI_FORMAT_R16G16B16A16_FLOAT;
 	pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 	pso.SampleDesc.Count = 1;
 
-	// Two states, because the engine asks for two blends: source alpha over the
-	// destination (text, menus, most sprites) and one over one (coronas, flares
-	// and every other additive glow). A single state made an additive sprite a
-	// dark quad around its bright middle, which is exactly what a corona is not.
-	HRESULT hr = d12.dev->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&d12.im2dPSO));
-	if(SUCCEEDED(hr)){
-		pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
-		pso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
-		pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-		pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
-		hr = d12.dev->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&d12.im2dPSOAdd));
-	}
-	vs->Release();
-	ps->Release();
+	ID3D12PipelineState *pipeline = nil;
+	HRESULT hr = d12.dev->CreateGraphicsPipelineState(&pso,
+	                                                  IID_PPV_ARGS(&pipeline));
 	if(FAILED(hr)){
-		printf("d3d12: pipeline creation failed: 0x%08x\n", (unsigned)hr);
+		printf("d3d12: im2d pipeline failed: 0x%08x "
+		       "(topology %u blend %u/%u ztest %u zwrite %u ldr %u)\n",
+		       (unsigned)hr, key->topology, key->srcBlend, key->dstBlend,
+		       key->zTest, key->zWrite, key->ldr);
 		return 0;
 	}
+	im2dKeys[im2dPipeCount] = *key;
+	im2dPipes[im2dPipeCount] = pipeline;
+	im2dPipeCount++;
+	// One line per state the engine actually asks for, so "the radar is square"
+	// is answered by which pipeline the mask draw got.
+	printf("d3d12 im2d: pipeline topology %u blend %u/%u ztest %u zwrite %u "
+	       "target %s\n", key->topology, key->srcBlend, key->dstBlend,
+	       key->zTest, key->zWrite, key->ldr ? "display" : "scene");
 	return 1;
+}
+
+static ID3D12PipelineState*
+pipelineFor(D3D_PRIMITIVE_TOPOLOGY topology, int32 srcBlend, int32 dstBlend,
+            bool32 zTest, bool32 zWrite, bool32 ldr)
+{
+	Im2DKey key;
+	memset(&key, 0, sizeof(key));
+	key.topology = (uint32)topologyTypeFor(topology);
+	key.srcBlend = (uint32)srcBlend;
+	key.dstBlend = (uint32)dstBlend;
+	key.zTest = zTest ? 1 : 0;
+	key.zWrite = zWrite ? 1 : 0;
+	key.ldr = ldr ? 1 : 0;
+
+	for(uint32 i = 0; i < im2dPipeCount; i++)
+		if(im2dKeys[i].topology == key.topology &&
+		   im2dKeys[i].srcBlend == key.srcBlend &&
+		   im2dKeys[i].dstBlend == key.dstBlend &&
+		   im2dKeys[i].zTest == key.zTest &&
+		   im2dKeys[i].zWrite == key.zWrite &&
+		   im2dKeys[i].ldr == key.ldr)
+			return im2dPipes[i];
+
+	if(im2dPipeCount >= IM2D_PIPE_MAX){
+		static bool32 said;
+		if(!said){
+			said = 1;
+			printf("d3d12: the 2D pipeline cache is full (%d)\n",
+			       IM2D_PIPE_MAX);
+		}
+		return nil;
+	}
+	if(!createPipelineFor(&key))
+		return nil;
+	return im2dPipes[im2dPipeCount-1];
 }
 
 ID3D12Resource*
@@ -332,21 +467,39 @@ createUploadRing(uint64 size, uint8 **mapped)
 }
 
 // Copies vertex data into the frame's ring and returns where it landed. One
-// ring serves Im2D, Im3D and the object pipeline: the data is only read by the
-// command list that is submitted at the end of the frame, and the ring is reset
-// when that frame's fence has passed.
+// ring serves Im2D, Im3D and the object pipeline.
+//
+// Each in-flight frame writes its own region of the ring. There are two frames
+// in flight and everything a frame records holds an offset into this ring, so a
+// single region beginning again at zero would put this frame's vertices - a
+// skinned ped's deformed ones above all - under the previous frame's draws,
+// which still hold their offsets and are still executing. That is a picture
+// whose models jump between frames, and it is invisible in a still world: a
+// static geometry writes the same bytes to the same offsets every frame, so
+// only something that changes shows it. The region for this frame is free
+// because beginFrameFor waited for this backbuffer slot's fence.
 void
 uploadVerticesRing(const void *vertices, int32 numVertices, uint32 stride,
                    uint32 *offset)
 {
 	uint64 bytes = (uint64)numVertices*stride;
 	bytes = (bytes + 15) & ~15ULL;
-	if(d12.vertexUsed + bytes > VERTEX_RING_SIZE){
-		flushGpu();
-		beginFrame();
+	uint64 capacity = VERTEX_RING_SIZE / NUM_BUFFERS;
+	uint64 base = (uint64)d12.backbufferIndex * capacity;
+	if(d12.vertexUsed + bytes > capacity){
+		// Wrapping inside a frame would put a draw's own vertices under a draw
+		// recorded earlier in the same list, so this is said once and the
+		// region is reused from its start rather than pretending it is fine.
+		static bool32 said;
+		if(!said){
+			said = 1;
+			printf("d3d12: a frame's vertex region is full (%llu bytes); "
+			       "its vertices are reused\n",
+			       (unsigned long long)capacity);
+		}
 		d12.vertexUsed = 0;
 	}
-	*offset = (uint32)d12.vertexUsed;
+	*offset = (uint32)(base + d12.vertexUsed);
 	if(d12.frameOpen && d12.vertexPtr){
 		memcpy(d12.vertexPtr + *offset, vertices, (size_t)numVertices*stride);
 		d12.vertexUsed += bytes;
@@ -354,22 +507,30 @@ uploadVerticesRing(const void *vertices, int32 numVertices, uint32 stride,
 }
 
 // A block of the frame's constant ring: 256-byte aligned, as a constant buffer
-// view requires, and reset with the frame's fence like the vertex ring. A wrap
-// flushes and opens the next frame, which is safe because everything already
-// recorded belongs to the list that is about to be submitted.
+// view requires. It is split per in-flight frame for the same reason the vertex
+// ring is: the other slot's draws are still reading their own constants while
+// this frame is recorded, and sharing one region made an object jump with the
+// next frame's transform.
 bool32
 allocConstants(uint32 size, void **cpu, D3D12_GPU_VIRTUAL_ADDRESS *gpu)
 {
 	uint64 bytes = (uint64)((size + 255) & ~255u);
-	if(d12.constUsed + bytes > CONST_RING_SIZE){
-		flushGpu();
-		beginFrame();
+	uint64 capacity = CONST_RING_SIZE / NUM_BUFFERS;
+	uint64 base = (uint64)d12.backbufferIndex * capacity;
+	if(d12.constUsed + bytes > capacity){
+		static bool32 said;
+		if(!said){
+			said = 1;
+			printf("d3d12: a frame's constant region is full (%llu bytes); "
+			       "its blocks are reused\n",
+			       (unsigned long long)capacity);
+		}
 		d12.constUsed = 0;
 	}
 	if(!d12.frameOpen || d12.constPtr == nil)
 		return 0;
-	*cpu = d12.constPtr + d12.constUsed;
-	*gpu = d12.constRing->GetGPUVirtualAddress() + d12.constUsed;
+	*cpu = d12.constPtr + base + d12.constUsed;
+	*gpu = d12.constRing->GetGPUVirtualAddress() + base + d12.constUsed;
 	d12.constUsed += bytes;
 	return 1;
 }
@@ -454,8 +615,43 @@ im2dOpen(void)
 		return 1;	// the counted path has nothing to create
 	if(!createRootSignature(1, &d12.im2dRoot))
 		return 0;
-	if(!createPipeline())
+	if(!compileShader("VSMain", "vs_5_1", &im2dVSBlob))
 		return 0;
+	if(!compileShader("PSMain", "ps_5_1", &im2dPSBlob)){
+		im2dVSBlob->Release();
+		im2dVSBlob = nil;
+		return 0;
+	}
+	im2dPipeCount = 0;
+	// The states a frame actually asks for, built here so the first radar or the
+	// first faded sprite does not compile a pipeline mid-frame: replace
+	// (ONE/ZERO), source alpha over inverse, additive, the depth-tested variant
+	// the radar's tiles use, the radar's depth-only mask (ZERO/ONE, no test but
+	// the write on) and the multiply Neo's reflection mask asks for
+	// (ZERO/SRC_COLOR) - each for the three topology classes.
+	static const int32 states[][4] = {
+		{ BLENDONE, BLENDZERO, 0, 0 },
+		{ BLENDSRCALPHA, BLENDINVSRCALPHA, 0, 0 },
+		{ BLENDONE, BLENDONE, 0, 0 },
+		{ BLENDSRCALPHA, BLENDINVSRCALPHA, 1, 0 },
+		{ BLENDZERO, BLENDONE, 0, 1 },
+		{ BLENDZERO, BLENDSRCCOLOR, 0, 0 },
+	};
+	static const D3D_PRIMITIVE_TOPOLOGY topologies[3] = {
+		D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+		D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+		D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
+	};
+	// Both targets: the float scene target before the resolve and the display
+	// target after it, because the HUD is drawn after the resolve.
+	for(uint32 ldr = 0; ldr < 2; ldr++)
+		for(uint32 t = 0; t < nelem(topologies); t++)
+			for(uint32 s = 0; s < nelem(states); s++)
+				if(pipelineFor(topologies[t], states[s][0],
+				               states[s][1], states[s][2], states[s][3],
+				               ldr) == nil)
+					return 0;
+	d12.im2dReady = 1;
 	d12.vertexRing = createUploadRing(VERTEX_RING_SIZE, &d12.vertexPtr);
 	if(d12.vertexRing == nil)
 		return 0;
@@ -475,8 +671,16 @@ im2dClose(void)
 	if(d12.vertexRing){ d12.vertexRing->Release(); d12.vertexRing = nil; }
 	if(d12.constRing){ d12.constRing->Release(); d12.constRing = nil; }
 	if(d12.whiteTexture){ d12.whiteTexture->Release(); d12.whiteTexture = nil; }
-	if(d12.im2dPSO){ d12.im2dPSO->Release(); d12.im2dPSO = nil; }
-	if(d12.im2dPSOAdd){ d12.im2dPSOAdd->Release(); d12.im2dPSOAdd = nil; }
+	for(uint32 i = 0; i < im2dPipeCount; i++){
+		if(im2dPipes[i]){
+			im2dPipes[i]->Release();
+			im2dPipes[i] = nil;
+		}
+	}
+	im2dPipeCount = 0;
+	d12.im2dReady = 0;
+	if(im2dVSBlob){ im2dVSBlob->Release(); im2dVSBlob = nil; }
+	if(im2dPSBlob){ im2dPSBlob->Release(); im2dPSBlob = nil; }
 	if(d12.im2dRoot){ d12.im2dRoot->Release(); d12.im2dRoot = nil; }
 }
 
@@ -577,7 +781,7 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 {
 	if(!d12.real || vertices == nil || numVertices <= 0)
 		return;
-	if(!d12.im2dPSO)
+	if(!d12.im2dReady || im2dPipeCount == 0)
 		return;
 	if(!d12.frameOpen)
 		beginFrame();
@@ -617,10 +821,20 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	if(!d12.frameOpen)
 		return;
 
-	d12.list->SetPipelineState(stateCache.srcBlend == BLENDONE &&
-	                           stateCache.destBlend == BLENDONE &&
-	                           d12.im2dPSOAdd
-	                           ? d12.im2dPSOAdd : d12.im2dPSO);
+	// The pipeline is the engine's actual state, not a choice between two
+	// blends: the radar's mask (ZERO/ONE, depth write, no test) and the tiles
+	// drawn against it (depth test on) are two of the combinations this needs.
+	D3D_PRIMITIVE_TOPOLOGY topo = topologyFor(primType, 0);
+	// After the resolve the frame's target is the display buffer; before it the
+	// float scene target. The formats differ, so it is part of the key.
+	bool32 ldr = d12.sceneRTV.ptr == d12.currentRTV.ptr;
+	ID3D12PipelineState *pso = pipelineFor(topo, stateCache.srcBlend,
+	                                       stateCache.destBlend,
+	                                       stateCache.zTest != 0,
+	                                       stateCache.zWrite != 0, ldr);
+	if(pso == nil)
+		return;
+	d12.list->SetPipelineState(pso);
 	d12.list->SetGraphicsRootSignature(d12.im2dRoot);
 	setConstants();
 
@@ -643,7 +857,7 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	vb.SizeInBytes = numVertices*sizeof(Im2DVertex);
 	vb.StrideInBytes = sizeof(Im2DVertex);
 	d12.list->IASetVertexBuffers(0, 1, &vb);
-	d12.list->IASetPrimitiveTopology(topologyFor(primType, 0));
+	d12.list->IASetPrimitiveTopology(topo);
 
 	int32 count = numVertices;
 	switch(primType){

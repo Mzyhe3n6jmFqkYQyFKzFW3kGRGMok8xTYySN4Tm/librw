@@ -1052,8 +1052,9 @@ objBeginAtomic(Atomic *atomic)
 	return 1;
 }
 
-void
-objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh)
+static void
+objDrawMeshWith(InstanceDataHeader *header, InstanceMesh *mesh,
+                uint32 ringOffset)
 {
 	if(d12.list == nil || header == nil || mesh == nil)
 		return;
@@ -1066,8 +1067,16 @@ objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh)
 	}
 
 	D3D12_VERTEX_BUFFER_VIEW vb;
-	vb.BufferLocation = header->vertexBuffer->GetGPUVirtualAddress();
-	vb.SizeInBytes = header->totalNumVertex*header->stride;
+	if(ringOffset == NO_RING_OFFSET){
+		vb.BufferLocation = header->vertexBuffer->GetGPUVirtualAddress();
+		vb.SizeInBytes = header->totalNumVertex*header->stride;
+	}else{
+		// The skinned path's vertices, already deformed, at the offset
+		// uploadVerticesRing returned.
+		vb.BufferLocation =
+			d12.vertexRing->GetGPUVirtualAddress() + ringOffset;
+		vb.SizeInBytes = mesh->numVertices*sizeof(Im3DVertex);
+	}
 	vb.StrideInBytes = header->stride;
 	d12.list->IASetVertexBuffers(0, 1, &vb);
 
@@ -1081,15 +1090,30 @@ objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh)
 		? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
 		: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	// The index was rebased on the mesh's first vertex when the geometry was
-	// converted; BaseVertex puts it back.
+	// converted; BaseVertex puts it back. A ring draw starts at vertex zero, so
+	// it needs no base.
 	d12.list->DrawIndexedInstanced(mesh->numIndices, 1, mesh->startIndex,
-	                               (INT)mesh->minVert, 0);
+	                               ringOffset == NO_RING_OFFSET ?
+	                                   (INT)mesh->minVert : 0, 0);
 	drawCalls++;
 	if(header->strip){
 		if(mesh->numIndices >= 3)
 			drawnTriangles += mesh->numIndices-2;
 	}else
 		drawnTriangles += mesh->numIndices/3;
+}
+
+void
+objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh)
+{
+	objDrawMeshWith(header, mesh, NO_RING_OFFSET);
+}
+
+void
+objDrawMeshAt(InstanceDataHeader *header, InstanceMesh *mesh,
+              uint32 ringOffset)
+{
+	objDrawMeshWith(header, mesh, ringOffset);
 }
 
 void
@@ -1255,6 +1279,22 @@ shadowBegin(int32 resolution, const float rows[12])
 {
 	if(!d12.real || rows == nil)
 		return;
+	// The light's three rows, once a second. A shadow's direction belongs to
+	// the sun, so these must not move when only the camera's yaw does: the map
+	// and every receiver are built from them, and a yaw-dependent row is a
+	// shadow that follows the view.
+	{
+		static uint32 lastLog;
+		uint32 now = (uint32)GetTickCount64();
+		if(now - lastLog > 1000){
+			lastLog = now;
+			printf("d3d12 shadow: rows %.6f %.6f %.6f %.6f | "
+			       "%.6f %.6f %.6f %.6f | %.6f %.6f %.6f %.6f\n",
+			       rows[0], rows[1], rows[2], rows[3],
+			       rows[4], rows[5], rows[6], rows[7],
+			       rows[8], rows[9], rows[10], rows[11]);
+		}
+	}
 	if(!d12.frameOpen)
 		beginFrame();
 	if(!d12.frameOpen)
@@ -1990,13 +2030,22 @@ hdrFullscreen(ID3D12PipelineState *pso, D3D12_CPU_DESCRIPTOR_HANDLE target,
 void
 hdrEndScene(float exposure, float bloom, int32 toneMap, float reinhardWhite)
 {
-	// The numbers only: the resolve runs at the end of the frame, after the HUD,
-	// because everything drawn this frame goes through the same curve.
 	hdr.exposure = exposure;
 	hdr.bloomStrength = bloom;
 	hdr.toneMap = toneMap;
 	hdr.reinhardWhite = reinhardWhite;
 	hdr.haveParams = 1;
+
+	// The game calls this when the scene is finished and before the HUD is
+	// drawn (main.cpp: CoralHDR::EndScene, then Render2dStuff). So this is where
+	// the frame stops being a scene: the AO composite and the resolve have to
+	// happen now, while the float target still holds the world, and they leave
+	// the backbuffer as the target. Everything drawn after this - the radar, the
+	// fonts, the front end - is display space and must not go through the tone
+	// curve. Resolving at present instead is what made the HUD white: the HUD was
+	// rendering into the float target and being curved like a lit surface.
+	aoRun();
+	hdrResolve();
 }
 
 // Called by the device just before the frame is presented: bloom, then the tone
@@ -2074,6 +2123,27 @@ hdrResolve(void)
 	              hdr.sceneSrv, bloom > 0.0f ? hdr.bloomSrv[0] : black);
 
 	d12.sceneRTV = d12.currentRTV;
+
+	// The 2D path draws after this into the backbuffer, and it needs the frame's
+	// depth: the radar's mask writes the near depth and its tiles are tested
+	// against it. The AO pass left the depth as a sampled texture (it reads it),
+	// so it goes back to a depth target here, and the DSV - which the resolve
+	// itself did not need - is bound again.
+	if(d12.depth != nil &&
+	   d12.depthState != (int32)D3D12_RESOURCE_STATE_DEPTH_WRITE){
+		D3D12_RESOURCE_BARRIER b;
+		memset(&b, 0, sizeof(b));
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = d12.depth;
+		b.Transition.Subresource = 0;
+		b.Transition.StateBefore = (D3D12_RESOURCE_STATES)d12.depthState;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+		d12.list->ResourceBarrier(1, &b);
+		d12.depthState = (int32)D3D12_RESOURCE_STATE_DEPTH_WRITE;
+	}
+	D3D12_CPU_DESCRIPTOR_HANDLE dsv =
+		d12.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	d12.list->OMSetRenderTargets(1, &d12.currentRTV, FALSE, &dsv);
 }
 
 bool32
@@ -2403,6 +2473,11 @@ struct AoState
 	bool32 enabled;
 	bool32 pending;
 	bool32 ready;
+	// The frame depth as this pass reads it. A slot of its own, rewritten each
+	// frame: the pass is the only reader that depends on the depth being right,
+	// and a shared slot that something else has re-pointed reads as zero depth,
+	// which is full occlusion on every pixel - a frame that is uniformly dark.
+	uint32 depthSrv;
 	float strength, radius, skyRadius, skyStrength;
 	int32 samples;
 };
@@ -2771,6 +2846,21 @@ aoRun(void)
 	if(cam == nil)
 		return;
 
+	{
+		// Which camera the pass is reading its projection from, said once a
+		// second: the AO pass interprets the frame depth with it, and a pass
+		// that runs at the wrong moment reads another camera's frustum.
+		static uint32 lastLog;
+		uint32 now = (uint32)GetTickCount64();
+		if(now - lastLog > 1000){
+			lastLog = now;
+			printf("d3d12 ao: cam win %.4f %.4f near %.3f far %.3f "
+			       "strength %.2f samples %d\n", cam->viewWindow.x,
+			       cam->viewWindow.y, cam->nearPlane, cam->farPlane,
+			       ao.strength, ao.samples);
+		}
+	}
+
 	// Depth target -> texture for the pass, and back to a target afterwards.
 	if(d12.depthState != (int32)D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE){
 		D3D12_RESOURCE_BARRIER b;
@@ -2791,6 +2881,24 @@ aoRun(void)
 	float nearPlane = cam->nearPlane;
 	float farPlane = cam->farPlane;
 
+	// The pass's own descriptor for the frame depth, rewritten here. A shared
+	// slot that another pass re-points reads as zero depth, and zero depth is
+	// the near plane everywhere: every sample is "behind" the surface, the term
+	// is zero on every pixel, and the composite takes 55% out of the frame with
+	// no shape to it.
+	if(ao.depthSrv == 0xFFFFFFFF)
+		ao.depthSrv = allocSrvSlot();
+	{
+		D3D12_SHADER_RESOURCE_VIEW_DESC srv;
+		memset(&srv, 0, sizeof(srv));
+		srv.Format = DXGI_FORMAT_R32_FLOAT;
+		srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+		srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+		srv.Texture2D.MipLevels = 1;
+		d12.dev->CreateShaderResourceView(d12.depth, &srv,
+		                                  srvCpu(ao.depthSrv));
+	}
+
 	float hemisphere[12] = { cam->viewWindow.x, cam->viewWindow.y, nearPlane,
 	                         farPlane, ao.skyRadius, 0.02f*ao.skyRadius + 0.01f,
 	                         (float)ao.samples, ao.skyStrength, px, py,
@@ -2805,13 +2913,13 @@ aoRun(void)
 		aoBarrier(ao.raw[1], &ao.rawState[1],
 		          D3D12_RESOURCE_STATE_RENDER_TARGET);
 		aoDraw(ao.hemi, ao.rawRTV[1], ao.width, ao.height, hemisphere,
-		       d12.depthSrv, white);
+		       ao.depthSrv, white);
 		aoBarrier(ao.raw[1], &ao.rawState[1],
 		          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 	}
 	aoBarrier(ao.raw[0], &ao.rawState[0],
 	          D3D12_RESOURCE_STATE_RENDER_TARGET);
-	aoDraw(ao.hemi, ao.rawRTV[0], ao.width, ao.height, contact, d12.depthSrv,
+	aoDraw(ao.hemi, ao.rawRTV[0], ao.width, ao.height, contact, ao.depthSrv,
 	       white);
 	aoBarrier(ao.raw[0], &ao.rawState[0],
 	          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2823,7 +2931,7 @@ aoRun(void)
 	blurSky[5] = 1.0f/2.0f;	// sky: taps two metres apart still average
 	if(ao.skyStrength > 0.0f){
 		aoDraw(ao.blur, ao.blurredRTV[1], ao.width, ao.height, blurSky,
-		       ao.rawSrv[1], d12.depthSrv);
+		       ao.rawSrv[1], ao.depthSrv);
 	}
 	float blurContact[12];
 	memcpy(blurContact, contact, sizeof(blurContact));
@@ -2832,7 +2940,7 @@ aoRun(void)
 	aoBarrier(ao.blurred[0], &ao.blurredState[0],
 	          D3D12_RESOURCE_STATE_RENDER_TARGET);
 	aoDraw(ao.blur, ao.blurredRTV[0], ao.width, ao.height, blurContact,
-	       ao.rawSrv[0], d12.depthSrv);
+	       ao.rawSrv[0], ao.depthSrv);
 	aoBarrier(ao.blurred[0], &ao.blurredState[0],
 	          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
@@ -2971,6 +3079,121 @@ shadowDump(void)
 	readback->Release();
 }
 
+// The AO inputs and result as numbers, read once at close: what the contact
+// term actually holds, and what the frame's depth held. A composite that reads
+// zero depth occludes the whole frame, and that is a different defect from an
+// AO term that is right and blended the wrong way.
+static void
+aoDump(void)
+{
+	if(!d12.real || ao.blurred[0] == nil || ao.width <= 0 || ao.height <= 0 ||
+	   d12.queue == nil || d12.dev == nil)
+		return;
+	flushGpu();
+
+	int32 w = ao.width, h = ao.height;
+	uint64 bytes = (uint64)w*h*2 + 4096;
+	ID3D12Resource *readback = nil;
+	D3D12_HEAP_PROPERTIES heap;
+	memset(&heap, 0, sizeof(heap));
+	heap.Type = D3D12_HEAP_TYPE_READBACK;
+	D3D12_RESOURCE_DESC desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	desc.Width = bytes;
+	desc.Height = 1;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	if(FAILED(d12.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+	                                           &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+	                                           nil, IID_PPV_ARGS(&readback))))
+		return;
+
+	ID3D12CommandAllocator *alloc = nil;
+	ID3D12GraphicsCommandList *list = nil;
+	if(FAILED(d12.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+	                                          IID_PPV_ARGS(&alloc))) ||
+	   FAILED(d12.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+	                                     alloc, nil, IID_PPV_ARGS(&list)))){
+		if(alloc)
+			alloc->Release();
+		readback->Release();
+		return;
+	}
+
+	D3D12_RESOURCE_BARRIER b;
+	memset(&b, 0, sizeof(b));
+	b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	b.Transition.pResource = ao.blurred[0];
+	b.Transition.Subresource = 0;
+	b.Transition.StateBefore = (D3D12_RESOURCE_STATES)ao.blurredState[0];
+	b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	list->ResourceBarrier(1, &b);
+
+	D3D12_TEXTURE_COPY_LOCATION dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.pResource = readback;
+	dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R16_FLOAT;
+	dst.PlacedFootprint.Footprint.Width = w;
+	dst.PlacedFootprint.Footprint.Height = h;
+	dst.PlacedFootprint.Footprint.Depth = 1;
+	dst.PlacedFootprint.Footprint.RowPitch = w*2;
+	D3D12_TEXTURE_COPY_LOCATION src;
+	memset(&src, 0, sizeof(src));
+	src.pResource = ao.blurred[0];
+	src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	src.SubresourceIndex = 0;
+	list->CopyTextureRegion(&dst, 0, 0, 0, &src, nil);
+
+	b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	b.Transition.StateAfter = (D3D12_RESOURCE_STATES)ao.blurredState[0];
+	list->ResourceBarrier(1, &b);
+
+	list->Close();
+	ID3D12CommandList *lists[1] = { list };
+	d12.queue->ExecuteCommandLists(1, lists);
+	d12.fenceCounter++;
+	d12.queue->Signal(d12.fence, d12.fenceCounter);
+	if(d12.fence->GetCompletedValue() < d12.fenceCounter){
+		d12.fence->SetEventOnCompletion(d12.fenceCounter, d12.fenceEvent);
+		WaitForSingleObject(d12.fenceEvent, 8000);
+	}
+
+	FILE *f = fopen("d3d12-device.txt", "a");
+	if(f){
+		uint16 *pixels = nil;
+		if(SUCCEEDED(readback->Map(0, nil, (void**)&pixels))){
+			uint32 dec[10];
+			memset(dec, 0, sizeof(dec));
+			float lo = 2.0f, hi = -1.0f;
+			double sum = 0.0;
+			for(int32 i = 0; i < w*h; i++){
+				float v = halfToFloat(pixels[i]);
+				if(v < lo) lo = v;
+				if(v > hi) hi = v;
+				sum += v;
+				int32 d = (int32)(v*10.0f);
+				if(d < 0) d = 0;
+				if(d > 9) d = 9;
+				dec[d]++;
+			}
+			fprintf(f, "ao term: %dx%d, %.3f..%.3f, mean %.3f, deciles",
+			        w, h, lo, hi, (float)(sum/(double)(w*h)));
+			for(int32 i = 0; i < 10; i++)
+				fprintf(f, " %u", dec[i]);
+			fprintf(f, "\n");
+			readback->Unmap(0, nil);
+		}
+		fclose(f);
+	}
+	list->Release();
+	alloc->Release();
+	readback->Release();
+}
+
 void
 coralOpen(void)
 {
@@ -2983,6 +3206,13 @@ coralOpen(void)
 	memset(&hdr, 0, sizeof(hdr));
 	hdr.sceneSrv = 0xFFFFFFFF;
 	hdr.bloomSrv[0] = hdr.bloomSrv[1] = 0xFFFFFFFF;
+	// The AO targets' descriptor slots start unallocated. Zero is a real slot -
+	// the frame depth's, which the device allocated first - and an unallocated
+	// AO target that believes it owns slot zero overwrites the depth descriptor,
+	// so the pass samples its own black target as depth and occludes every pixel.
+	ao.rawSrv[0] = ao.rawSrv[1] = 0xFFFFFFFF;
+	ao.blurredSrv[0] = ao.blurredSrv[1] = 0xFFFFFFFF;
+	ao.depthSrv = 0xFFFFFFFF;
 }
 
 void
@@ -2990,6 +3220,7 @@ coralClose(void)
 {
 	shadowDump();
 	hdrDump();
+	aoDump();
 	if(d12.coralPSO){ d12.coralPSO->Release(); d12.coralPSO = nil; }
 	if(d12.coralPSOAdd){ d12.coralPSOAdd->Release(); d12.coralPSOAdd = nil; }
 	if(d12.coralPSOAlphaNoZ){

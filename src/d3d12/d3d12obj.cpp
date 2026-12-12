@@ -761,28 +761,26 @@ defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header)
 	(void)geo;
 }
 
-void
-defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
+// The per-atomic state of the default object pass: the combined transform and
+// the block of lights, both decided once and then used by every mesh. They live
+// here between defaultBeginAtomic and the draws, because the skinned path draws
+// its meshes from the ring through the same pass.
+static float defaultTransform[16];
+static D3D12_GPU_VIRTUAL_ADDRESS defaultLights;
+
+bool32
+defaultBeginAtomic(Atomic *atomic, InstanceDataHeader *header)
 {
+	(void)header;
 	Camera *cam = (Camera*)engine->currentCamera;
 	if(cam == nil)
-		return;
+		return 0;
 
 	RawMatrix world, worldview, combined;
 	convMatrix(&world, atomic->getFrame()->getLTM());
 	RawMatrix::mult(&worldview, &world, &cam->devView);
 	RawMatrix::mult(&combined, &worldview, &cam->devProj);
-
-
-	D3D12_VERTEX_BUFFER_VIEW vb;
-	vb.BufferLocation = header->vertexBuffer->GetGPUVirtualAddress();
-	vb.SizeInBytes = header->totalNumVertex*header->stride;
-	vb.StrideInBytes = header->stride;
-
-	D3D12_INDEX_BUFFER_VIEW ib;
-	ib.BufferLocation = header->indexBuffer->GetGPUVirtualAddress();
-	ib.SizeInBytes = header->totalNumIndex*2;
-	ib.Format = DXGI_FORMAT_R16_UINT;
+	memcpy(defaultTransform, &combined, sizeof(defaultTransform));
 
 	// The world's lights for this atomic, asked for exactly the way the other
 	// two backends ask: one enumerate call, ambient added up out of it, the
@@ -822,40 +820,74 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		lightData.ambient.blue = 0.0f;
 	}
 
-	D3D12_GPU_VIRTUAL_ADDRESS lights = uploadLightBlock(
+	defaultLights = uploadLightBlock(
 		&world, &lightData.ambient, directionals, lightData.numDirectionals);
-	if(lights == 0)
-		lights = lightFallbackGpu;
+	if(defaultLights == 0)
+		defaultLights = lightFallbackGpu;
+	return 1;
+}
+
+void
+defaultDrawMeshAt(InstanceDataHeader *header, InstanceMesh *mesh,
+                  uint32 ringOffset)
+{
+	Material *m = mesh->material;
+	if(m == nil)
+		return;
+
+	D3D12_VERTEX_BUFFER_VIEW vb;
+	if(ringOffset == NO_RING_OFFSET){
+		vb.BufferLocation = header->vertexBuffer->GetGPUVirtualAddress();
+		vb.SizeInBytes = header->totalNumVertex*header->stride;
+	}else{
+		vb.BufferLocation =
+			d12.vertexRing->GetGPUVirtualAddress() + ringOffset;
+		vb.SizeInBytes = mesh->numVertices*sizeof(Im3DVertex);
+	}
+	vb.StrideInBytes = header->stride;
+
+	D3D12_INDEX_BUFFER_VIEW ib;
+	ib.BufferLocation = header->indexBuffer->GetGPUVirtualAddress();
+	ib.SizeInBytes = header->totalNumIndex*2;
+	ib.Format = DXGI_FORMAT_R16_UINT;
+
+	d12.list->SetPipelineState(d12.objPSO);
+	bindObject(defaultTransform, m->color,
+	           m->texture ? m->texture->raster : nil,
+	           &m->surfaceProps, defaultLights);
+	d12.list->IASetVertexBuffers(0, 1, &vb);
+	d12.list->IASetIndexBuffer(&ib);
+	d12.list->IASetPrimitiveTopology(header->strip ?
+		D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP :
+		D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	// The indices were rebased on the mesh's first vertex when the geometry
+	// was converted, so the draw has to put that vertex back: BaseVertex is
+	// the offset the subtraction removed. Without it every mesh whose range
+	// does not start at zero reads another mesh's vertices, and the model
+	// comes out as triangles strung between parts of itself. A ring draw has
+	// its vertices starting at zero, so it needs no base.
+	d12.list->DrawIndexedInstanced(mesh->numIndices, 1, mesh->startIndex,
+	                               ringOffset == NO_RING_OFFSET ?
+	                                   (INT)mesh->minVert : 0, 0);
+	drawCalls++;
+	if(header->strip){
+		if(mesh->numIndices >= 3)
+			drawnTriangles += mesh->numIndices-2;
+	}else
+		drawnTriangles += mesh->numIndices/3;
+}
+
+void
+defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
+{
+	if(!defaultBeginAtomic(atomic, header))
+		return;
 
 	InstanceMesh *inst = header->meshes;
-	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
-		Material *m = inst->material;
-		if(m == nil)
-			continue;
-		d12.list->SetPipelineState(d12.objPSO);
-		bindObject((const float*)&combined, m->color,
-		           m->texture ? m->texture->raster : nil,
-		           &m->surfaceProps, lights);
-		d12.list->IASetVertexBuffers(0, 1, &vb);
-		d12.list->IASetIndexBuffer(&ib);
-		d12.list->IASetPrimitiveTopology(header->strip ?
-			D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP :
-			D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		// The indices were rebased on the mesh's first vertex when the geometry
-		// was converted, so the draw has to put that vertex back: BaseVertex is
-		// the offset the subtraction removed. Without it every mesh whose range
-		// does not start at zero reads another mesh's vertices, and the model
-		// comes out as triangles strung between parts of itself.
-		d12.list->DrawIndexedInstanced(inst->numIndices, 1, inst->startIndex,
-		                               (INT)inst->minVert, 0);
-		drawCalls++;
-		if(header->strip){
-			if(inst->numIndices >= 3)
-				drawnTriangles += inst->numIndices-2;
-		}else
-			drawnTriangles += inst->numIndices/3;
-	}
+	for(uint32 i = 0; i < header->numMeshes; i++, inst++)
+		defaultDrawMeshAt(header, inst, NO_RING_OFFSET);
 }
+
 
 // --- ObjPipeline ---------------------------------------------------------
 
