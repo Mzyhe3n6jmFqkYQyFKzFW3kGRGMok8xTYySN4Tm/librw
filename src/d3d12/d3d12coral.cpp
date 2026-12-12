@@ -537,16 +537,23 @@ struct VSIn
 float4 VSMain(VSIn i) : SV_Position
 {
 	// The same three dot products the pixel shader samples with, so the map and
-	// the receivers cannot disagree about where a point lands. Both texture axes
+	// the receivers cannot disagree about where a point lands. The texture axes
 	// are flipped on the way in: the light's image plane as BuildLight lays it
 	// out runs opposite to the raster's own origin, which is measured against
 	// the Direct3D 9 map rather than assumed - an unflipped upload is a map
 	// rotated 180 degrees, and that shadows the whole street.
+	//
+	// The depth is the third of those rows and it is mapped the same way, to
+	// clip space: the row gives the light axis in [0,1], the rasteriser stores
+	// (z_clip + 1)/2, and the shader compares its own [0,1] depth against what
+	// it reads. Writing the row's value straight into z_clip stored (d+1)/2,
+	// which is greater than every receiver's d: nothing was ever in shadow.
 	float4 p = mul(world, float4(i.pos, 1.0));
 	float4 q = float4(p.xyz, 1.0);
 	return float4(1.0 - 2.0*dot(shadowRow0, q),
 	              2.0*dot(shadowRow1, q) - 1.0,
-	              dot(shadowRow2, q), 1.0);
+	              2.0*dot(shadowRow2, q) - 1.0,
+	              1.0);
 }
 )";
 
