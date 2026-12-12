@@ -260,7 +260,18 @@ createPipeline(void)
 	pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 	pso.SampleDesc.Count = 1;
 
+	// Two states, because the engine asks for two blends: source alpha over the
+	// destination (text, menus, most sprites) and one over one (coronas, flares
+	// and every other additive glow). A single state made an additive sprite a
+	// dark quad around its bright middle, which is exactly what a corona is not.
 	HRESULT hr = d12.dev->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&d12.im2dPSO));
+	if(SUCCEEDED(hr)){
+		pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+		pso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+		pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+		pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+		hr = d12.dev->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&d12.im2dPSOAdd));
+	}
 	vs->Release();
 	ps->Release();
 	if(FAILED(hr)){
@@ -288,11 +299,27 @@ createUploadRing(uint64 size, uint8 **mapped)
 	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
 	ID3D12Resource *res = nil;
-	if(FAILED(d12.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+	HRESULT hr = d12.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
 	                                           D3D12_RESOURCE_STATE_GENERIC_READ, nil,
-	                                           IID_PPV_ARGS(&res))))
+	                                           IID_PPV_ARGS(&res));
+	if(FAILED(hr)){
+		FILE *f = fopen("d3d12-device.txt", "a");
+		if(f){
+			fprintf(f, "createUploadRing %llu bytes failed: 0x%08x reason 0x%08x\n",
+			        (unsigned long long)size, (unsigned)hr,
+			        (unsigned)d12.dev->GetDeviceRemovedReason());
+			fclose(f);
+		}
 		return nil;
-	res->Map(0, nil, (void**)mapped);
+	}
+	if(FAILED(res->Map(0, nil, (void**)mapped))){
+		FILE *f = fopen("d3d12-device.txt", "a");
+		if(f){
+			fprintf(f, "createUploadRing %llu bytes map failed\n",
+			        (unsigned long long)size);
+			fclose(f);
+		}
+	}
 	return res;
 }
 
@@ -316,6 +343,27 @@ uploadVerticesRing(const void *vertices, int32 numVertices, uint32 stride,
 		memcpy(d12.vertexPtr + *offset, vertices, (size_t)numVertices*stride);
 		d12.vertexUsed += bytes;
 	}
+}
+
+// A block of the frame's constant ring: 256-byte aligned, as a constant buffer
+// view requires, and reset with the frame's fence like the vertex ring. A wrap
+// flushes and opens the next frame, which is safe because everything already
+// recorded belongs to the list that is about to be submitted.
+bool32
+allocConstants(uint32 size, void **cpu, D3D12_GPU_VIRTUAL_ADDRESS *gpu)
+{
+	uint64 bytes = (uint64)((size + 255) & ~255u);
+	if(d12.constUsed + bytes > CONST_RING_SIZE){
+		flushGpu();
+		beginFrame();
+		d12.constUsed = 0;
+	}
+	if(!d12.frameOpen || d12.constPtr == nil)
+		return 0;
+	*cpu = d12.constPtr + d12.constUsed;
+	*gpu = d12.constRing->GetGPUVirtualAddress() + d12.constUsed;
+	d12.constUsed += bytes;
+	return 1;
 }
 
 static bool32
@@ -381,6 +429,16 @@ whiteSrvSlot(void)
 	return whiteSlot != 0xFFFFFFFF ? whiteSlot : 0;
 }
 
+// The white texture itself, for a root descriptor: a root SRV carries a GPU
+// address, not a descriptor slot.
+ID3D12Resource *
+whiteTextureResource(void)
+{
+	if(whiteSlot == 0xFFFFFFFF)
+		createWhiteTexture();
+	return d12.whiteTexture;
+}
+
 bool32
 im2dOpen(void)
 {
@@ -393,6 +451,9 @@ im2dOpen(void)
 	d12.vertexRing = createUploadRing(VERTEX_RING_SIZE, &d12.vertexPtr);
 	if(d12.vertexRing == nil)
 		return 0;
+	d12.constRing = createUploadRing(CONST_RING_SIZE, &d12.constPtr);
+	if(d12.constRing == nil)
+		return 0;
 	// The white texture is created on the first draw that needs it, not here:
 	// DEVICEINIT runs before the driver plugins are constructed, and that is
 	// where the raster entry points come from.
@@ -404,8 +465,10 @@ void
 im2dClose(void)
 {
 	if(d12.vertexRing){ d12.vertexRing->Release(); d12.vertexRing = nil; }
+	if(d12.constRing){ d12.constRing->Release(); d12.constRing = nil; }
 	if(d12.whiteTexture){ d12.whiteTexture->Release(); d12.whiteTexture = nil; }
 	if(d12.im2dPSO){ d12.im2dPSO->Release(); d12.im2dPSO = nil; }
+	if(d12.im2dPSOAdd){ d12.im2dPSOAdd->Release(); d12.im2dPSOAdd = nil; }
 	if(d12.im2dRoot){ d12.im2dRoot->Release(); d12.im2dRoot = nil; }
 }
 
@@ -546,7 +609,10 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	if(!d12.frameOpen)
 		return;
 
-	d12.list->SetPipelineState(d12.im2dPSO);
+	d12.list->SetPipelineState(stateCache.srcBlend == BLENDONE &&
+	                           stateCache.destBlend == BLENDONE &&
+	                           d12.im2dPSOAdd
+	                           ? d12.im2dPSOAdd : d12.im2dPSO);
 	d12.list->SetGraphicsRootSignature(d12.im2dRoot);
 	setConstants();
 

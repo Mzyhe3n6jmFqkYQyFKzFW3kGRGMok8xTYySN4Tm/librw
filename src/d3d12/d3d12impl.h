@@ -22,8 +22,10 @@ namespace d3d12 {
 enum { NUM_BUFFERS = 2 };
 enum { NUM_SRV_SLOTS = 8192 };
 enum { VERTEX_RING_SIZE = 4*1024*1024 };
+enum { CONST_RING_SIZE = 8*1024*1024 };
 enum { MAX_IM2D_VERTICES = 10000 };
 enum { MAX_IM2D_INDICES = 10000 };
+enum { SHADOW_MAX_RESOLUTION = 4096 };
 
 struct DeviceState
 {
@@ -62,15 +64,56 @@ struct DeviceState
 
 	ID3D12RootSignature *im2dRoot;
 	ID3D12PipelineState *im2dPSO;
+	ID3D12PipelineState *im2dPSOAdd;
 	ID3D12RootSignature *objRoot;
 	ID3D12PipelineState *objPSO;
 	ID3D12PipelineState *objPSOLine;
 	ID3D12PipelineState *objPSOPoint;
+	// The same three, blending additively; a corona or a light flare is the
+	// additive state, and the state cache says which one a draw is.
+	ID3D12PipelineState *objPSOAdd;
+	ID3D12PipelineState *objPSOLineAdd;
+	ID3D12PipelineState *objPSOPointAdd;
+	// The same three with depth writes off: additive geometry that sits in the
+	// world (coronas, flares) must not occlude what is behind it.
+	ID3D12PipelineState *objPSONoZ;
+	ID3D12PipelineState *objPSOLineNoZ;
+	ID3D12PipelineState *objPSOPointNoZ;
+	ID3D12PipelineState *objPSOAddNoZ;
+	ID3D12PipelineState *objPSOLineAddNoZ;
+	ID3D12PipelineState *objPSOPointAddNoZ;
 	ID3D12Resource *whiteTexture;
+
+	// The shaded (Coral) object pass: its own root signature, one pipeline per
+	// blend/depth-write combination, and the two records above.
+	ID3D12RootSignature *coralRoot;
+	ID3D12PipelineState *coralPSO;		// source alpha over inverse, writes depth
+	ID3D12PipelineState *coralPSOAdd;	// one over one, writes depth
+	ID3D12PipelineState *coralPSOAlphaNoZ;
+	ID3D12PipelineState *coralPSOAddNoZ;
+	bool32 coralReady;
+
+	// The sun shadow map: a real depth target and the pipeline that fills it.
+	ID3D12Resource *shadowMap;
+	int32 shadowResolution;
+	int32 shadowState;
+	ID3D12PipelineState *shadowPSO;
+	ID3D12RootSignature *shadowRoot;
+	float shadowRows[12];
+	bool32 shadowReady;
+
+	// Coral's sky: one full-screen triangle.
+	ID3D12RootSignature *skyRoot;
+	ID3D12PipelineState *skyPSO;
 
 	ID3D12Resource *vertexRing;
 	uint8 *vertexPtr;
 	uint64 vertexUsed;
+
+	ID3D12Resource *constRing;
+	uint8 *constPtr;
+	uint64 constUsed;
+	uint64 frameSerial;
 
 	// Texture uploads are batched into their own command list and executed
 	// just before the next frame: same queue, so the order holds, and no
@@ -176,6 +219,18 @@ bool32 createRootSignature(bool32 clamp, ID3D12RootSignature **out);
 ID3D12Resource *createUploadRing(uint64 size, uint8 **mapped);
 void uploadVerticesRing(const void *vertices, int32 numVertices, uint32 stride,
 	uint32 *offset);
+// A block of the frame's constant ring. 256-byte aligned, as D3D12 requires of
+// a constant buffer view; the ring is reset with the frame's fence.
+bool32 allocConstants(uint32 size, void **cpu, D3D12_GPU_VIRTUAL_ADDRESS *gpu);
+// The white texture's resource, for a root descriptor that binds it.
+ID3D12Resource *whiteTextureResource(void);
+
+// The shaded object pass and the frame's own additions to it. coralOpen runs
+// with the rest of the object pipeline, not at device creation: nothing here is
+// needed until a frame has a camera.
+void coralOpen(void);
+void coralClose(void);
+uint32 shadowSrvSlot(void);
 void im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
 void im3dRenderPrimitive(PrimitiveType primType);
 void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);

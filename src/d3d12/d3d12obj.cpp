@@ -155,17 +155,29 @@ createObjectPipeline(void)
 		  (UINT)offsetof(Im3DVertex, u), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
-	// One pipeline state per topology group. A state names the group it
-	// draws, and Im3D asks for lines and points as well as triangles; a single
-	// triangle state used for a line batch is a validation error and nothing
-	// on screen.
-	struct { D3D12_PRIMITIVE_TOPOLOGY_TYPE type; ID3D12PipelineState **out; } states[3] = {
-		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, &d12.objPSO },
-		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, &d12.objPSOLine },
-		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, &d12.objPSOPoint },
+	// One pipeline state per topology group and per blend/depth-write class. A
+	// state names the group it draws, and Im3D asks for lines and points as
+	// well as triangles; a single triangle state used for a line batch is a
+	// validation error and nothing on screen. The blend classes are the corona
+	// state's (one over one, no depth write) and the world's (source alpha over
+	// inverse, writing depth): the state cache says which a draw is.
+	struct { D3D12_PRIMITIVE_TOPOLOGY_TYPE type; bool32 additive;
+	         bool32 depthWrite; ID3D12PipelineState **out; } states[] = {
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, 0, 1, &d12.objPSO },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, 0, 1, &d12.objPSOLine },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, 0, 1, &d12.objPSOPoint },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, 0, 0, &d12.objPSONoZ },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, 0, 0, &d12.objPSOLineNoZ },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, 0, 0, &d12.objPSOPointNoZ },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, 1, 1, &d12.objPSOAdd },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, 1, 1, &d12.objPSOLineAdd },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, 1, 1, &d12.objPSOPointAdd },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, 1, 0, &d12.objPSOAddNoZ },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, 1, 0, &d12.objPSOLineAddNoZ },
+		{ D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, 1, 0, &d12.objPSOPointAddNoZ },
 	};
 
-	for(int i = 0; i < 3; i++){
+	for(int i = 0; i < (int)nelem(states); i++){
 		D3D12_GRAPHICS_PIPELINE_STATE_DESC pso;
 		memset(&pso, 0, sizeof(pso));
 		pso.pRootSignature = d12.objRoot;
@@ -191,16 +203,26 @@ createObjectPipeline(void)
 		pso.RasterizerState.AntialiasedLineEnable = FALSE;
 
 		pso.BlendState.RenderTarget[0].BlendEnable = TRUE;
-		pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
-		pso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+		if(states[i].additive){
+			pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+			pso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+			pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+			pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+		}else{
+			pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+			pso.BlendState.RenderTarget[0].DestBlend =
+				D3D12_BLEND_INV_SRC_ALPHA;
+			pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+			pso.BlendState.RenderTarget[0].DestBlendAlpha =
+				D3D12_BLEND_INV_SRC_ALPHA;
+		}
 		pso.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
-		pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
-		pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
 		pso.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
 		pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
 
 		pso.DepthStencilState.DepthEnable = TRUE;
-		pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+		pso.DepthStencilState.DepthWriteMask = states[i].depthWrite
+			? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
 		pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
 		pso.DepthStencilState.StencilEnable = FALSE;
 
@@ -301,38 +323,57 @@ drawRingBatch(uint32 offset, int32 numVertices, PrimitiveType primType)
 
 	D3D12_PRIMITIVE_TOPOLOGY topo;
 	int32 count;
-	ID3D12PipelineState *state;
+	int32 group;	// 0 triangle, 1 line, 2 point
 	switch(primType){
 	case PRIMTYPELINELIST:
 		topo = D3D_PRIMITIVE_TOPOLOGY_LINELIST;
 		count = numVertices/2*2;
-		state = d12.objPSOLine;
+		group = 1;
 		break;
 	case PRIMTYPEPOLYLINE:
 		topo = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;
 		count = numVertices;
-		state = d12.objPSOLine;
+		group = 1;
 		break;
 	case PRIMTYPETRISTRIP:
 		topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
 		count = numVertices;
-		state = d12.objPSO;
+		group = 0;
 		if(count >= 3)
 			drawnTriangles += count-2;
 		break;
 	case PRIMTYPEPOINTLIST:
 		topo = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
 		count = numVertices;
-		state = d12.objPSOPoint;
+		group = 2;
 		break;
 	case PRIMTYPETRILIST:
 	default:
 		topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 		count = numVertices/3*3;
-		state = d12.objPSO;
+		group = 0;
 		drawnTriangles += count/3;
 		break;
 	}
+	// The blend and the depth write are the engine's own state, not a property
+	// of Im3D: a corona asks for one over one with no depth write, a marker for
+	// source alpha and depth.
+	bool32 additive = stateCache.srcBlend == BLENDONE &&
+	                  stateCache.destBlend == BLENDONE;
+	bool32 depthWrite = stateCache.zWrite != 0;
+	ID3D12PipelineState *state;
+	if(group == 1)
+		state = additive
+			? (depthWrite ? d12.objPSOLineAdd : d12.objPSOLineAddNoZ)
+			: (depthWrite ? d12.objPSOLine : d12.objPSOLineNoZ);
+	else if(group == 2)
+		state = additive
+			? (depthWrite ? d12.objPSOPointAdd : d12.objPSOPointAddNoZ)
+			: (depthWrite ? d12.objPSOPoint : d12.objPSOPointNoZ);
+	else
+		state = additive
+			? (depthWrite ? d12.objPSOAdd : d12.objPSOAddNoZ)
+			: (depthWrite ? d12.objPSO : d12.objPSONoZ);
 	d12.list->SetPipelineState(state);
 	d12.list->IASetPrimitiveTopology(topo);
 	d12.list->DrawInstanced(count, 1, 0, 0);
@@ -475,7 +516,6 @@ fillVertices(Geometry *geo, InstanceDataHeader *header)
 	}
 	header->vertexBuffer->Unmap(0, nil);
 }
-
 static void
 buildMeshes(Geometry *geo, InstanceDataHeader *header)
 {
@@ -584,7 +624,13 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		d12.list->IASetPrimitiveTopology(header->strip ?
 			D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP :
 			D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		d12.list->DrawIndexedInstanced(inst->numIndices, 1, inst->startIndex, 0, 0);
+		// The indices were rebased on the mesh's first vertex when the geometry
+		// was converted, so the draw has to put that vertex back: BaseVertex is
+		// the offset the subtraction removed. Without it every mesh whose range
+		// does not start at zero reads another mesh's vertices, and the model
+		// comes out as triangles strung between parts of itself.
+		d12.list->DrawIndexedInstanced(inst->numIndices, 1, inst->startIndex,
+		                               (INT)inst->minVert, 0);
 		drawCalls++;
 		if(header->strip){
 			if(inst->numIndices >= 3)
@@ -707,6 +753,7 @@ objOpen(void)
 {
 	if(!d12.real)
 		return 1;
+	coralOpen();
 	return createObjectPipeline();
 }
 
@@ -716,6 +763,22 @@ objClose(void)
 	if(d12.objPSO){ d12.objPSO->Release(); d12.objPSO = nil; }
 	if(d12.objPSOLine){ d12.objPSOLine->Release(); d12.objPSOLine = nil; }
 	if(d12.objPSOPoint){ d12.objPSOPoint->Release(); d12.objPSOPoint = nil; }
+	if(d12.objPSONoZ){ d12.objPSONoZ->Release(); d12.objPSONoZ = nil; }
+	if(d12.objPSOLineNoZ){ d12.objPSOLineNoZ->Release(); d12.objPSOLineNoZ = nil; }
+	if(d12.objPSOPointNoZ){ d12.objPSOPointNoZ->Release(); d12.objPSOPointNoZ = nil; }
+	if(d12.objPSOAdd){ d12.objPSOAdd->Release(); d12.objPSOAdd = nil; }
+	if(d12.objPSOLineAdd){ d12.objPSOLineAdd->Release(); d12.objPSOLineAdd = nil; }
+	if(d12.objPSOPointAdd){ d12.objPSOPointAdd->Release(); d12.objPSOPointAdd = nil; }
+	if(d12.objPSOAddNoZ){ d12.objPSOAddNoZ->Release(); d12.objPSOAddNoZ = nil; }
+	if(d12.objPSOLineAddNoZ){
+		d12.objPSOLineAddNoZ->Release();
+		d12.objPSOLineAddNoZ = nil;
+	}
+	if(d12.objPSOPointAddNoZ){
+		d12.objPSOPointAddNoZ->Release();
+		d12.objPSOPointAddNoZ = nil;
+	}
+	coralClose();
 	if(d12.objRoot){ d12.objRoot->Release(); d12.objRoot = nil; }
 }
 

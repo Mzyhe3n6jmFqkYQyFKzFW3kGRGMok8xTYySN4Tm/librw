@@ -382,7 +382,8 @@ createTargets(void)
 		D3D12_DESCRIPTOR_HEAP_DESC dsvDesc;
 		memset(&dsvDesc, 0, sizeof(dsvDesc));
 		dsvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-		dsvDesc.NumDescriptors = 1;
+		// 0: the frame, 1: the sun shadow map.
+		dsvDesc.NumDescriptors = 2;
 		if(FAILED(d12.dev->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(&d12.dsvHeap))))
 			return 0;
 	}
@@ -548,6 +549,8 @@ beginFrameFor(void)
 	d12.list->RSSetScissorRects(1, &sc);
 
 	d12.vertexUsed = 0;
+	d12.constUsed = 0;
+	d12.frameSerial++;
 	d12.frameOpen = true;
 }
 

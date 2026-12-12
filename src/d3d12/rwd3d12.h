@@ -258,6 +258,132 @@ void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
 void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
 ObjPipeline *makeDefaultPipeline(void);
 
+// --- the shaded object pass ------------------------------------------------
+//
+// The lit pipeline the game's Coral side draws through. It is the same geometry
+// as the default pipeline - the same instance data, the same Im3DVertex - and a
+// different shader: one that takes the frame's sun, sky, shadow map and lamps
+// and a material's mapping instead of the prelight. The game fills the records
+// below from the values the Direct3D 9 Coral uploader writes to c40..c124, then
+// draws one mesh at a time so a texture and a material can change between them.
+//
+// The records are written once a frame (frame lighting) and once a mesh
+// (material), not once a draw call target: the backend copies each into the
+// upload ring.
+
+enum { CORAL_LIGHT_MAX = 16 };
+
+// Everything one frame's shader reads. The layout is the shader's cbuffer b1,
+// in this order: sunDir, sunColor, skyTop, skyHorizon, ground, ambient,
+// ambientC0, ambientC1, eye, misc, occlusion, shadow rows/direction/texel/
+// depth/bias, the near map's copies, the lights and their count, the fog.
+struct ObjFrameLighting
+{
+	float sunDir[4];		// xyz: unit vector towards the sun
+	float sunColor[4];		// rgb: sunlight, linear
+	float skyTop[4];		// rgb: zenith radiance
+	float skyHorizon[4];		// rgb: horizon radiance
+	float ground[4];		// rgb: the sky's ground bounce
+	float ambient[4];		// rgb: the hour's ambient
+	float ambientC0[4];		// rgb: the ambient's constant band
+	float ambientC1[4];		// rgb: the band that follows the normal's height
+	float eye[4];			// xyz: the camera's position
+	float misc[4];			// exposure, HDR target, daylight, debug view
+	float occlusion[4];		// x: sky visibility strength (0 = off)
+	float shadowRows[12];		// rows 0..2 of worldToShadow (u, v, depth)
+	float shadowDirection[4];	// xyz: the way the sun travels, w: strength
+	float shadowTexel[4];		// xy: 1/resolution, z: resolution, w: this frame's
+	float shadowDepth[4];		// y: metres a stored depth of 1 covers, z: box width
+	float shadowBias[4];		// x: constant metres, y: slope-scaled metres
+	float nearRows[12];		// the near map's copies
+	float nearTexel[4];
+	float nearDepth[4];
+	float nearBias[4];
+	float lights[CORAL_LIGHT_MAX*16];	// four float4 per light
+	float lightParams[4];		// x: count, y: gain
+	float fogColor[4];		// the backend fills this and fogData from the frame
+	float fogData[4];		// start, end, 1/(start-end), disable
+};
+
+// One material's shading record, the shader's cbuffer b2: c40..c59 of the
+// Direct3D 9 pipeline, in the same order.
+struct ObjMaterial
+{
+	float coralMat[4];		// metalness, roughness, lightmap strength, gloss strength
+	float coralFlags[4];		// as the Direct3D 9 uploader writes them
+	float matColour[4];
+	float normal[4];		// has a map, strength, tiling u, tiling v
+	float normalSize[4];		// map width, height, world projection, unused
+	float maps[4];			// packed map, has ao, has roughness, has metalness
+	float mapMisc[4];		// has emissive map, ao strength, unused, unused
+	float emissionParams[4];	// emissive, strength, unused, unused
+	float emissionColour[4];	// linear rgb, w unused
+};
+
+enum ObjTextureSlot
+{
+	OBJTEX_ALBEDO,
+	OBJTEX_LIGHTMAP,
+	OBJTEX_GLOSS,
+	OBJTEX_NORMAL,
+	OBJTEX_PACKED,
+	OBJTEX_EMISSIVE,
+	OBJTEX_COUNT
+};
+
+// The frame's lighting for the shaded pipeline. Cheap: the record is copied
+// into the upload ring on the first shaded draw of the next frame.
+void objSetFrameLighting(const ObjFrameLighting *lighting);
+
+// One material: copies the record into the upload ring and binds it.
+void objSetMaterial(const ObjMaterial *material);
+
+// One texture slot. Nil binds white, which is what Direct3D 9 returns for a
+// stage with no texture; a shader whose flags say "no map" never uses it.
+void objSetTexture(int32 slot, Raster *raster);
+
+// Starts a shaded atomic: binds the pipeline state for the current blend and
+// depth-write states, the frame record, the transform and the shadow map.
+// False when the atomic has no geometry to draw.
+bool32 objBeginAtomic(Atomic *atomic);
+void objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh);
+void objEndAtomic(void);
+
+// --- the sun shadow map ----------------------------------------------------
+//
+// A real depth target, not the 16-bit depth packed into a colour raster the
+// Direct3D 9 path needs. The caller owns the light: it hands over the rows it
+// computed (the same worldToShadow the shader samples with), then every caster
+// atomic, and the backend draws them depth-only into the map.
+//
+// shadowBegin ends the scene camera's command list and holds the device until
+// shadowEnd; the frame's own render target is bound again by the next camera
+// begin. `resolution` is square.
+void shadowBegin(int32 resolution, const float rows[12]);
+void shadowDrawAtomic(Atomic *atomic);
+void shadowEnd(void);
+
+// --- the sky ---------------------------------------------------------------
+//
+// One full-screen triangle painted from the hour's own colours, the sun and the
+// camera's axes: Coral's sky, the same model the Direct3D 9 and GL shaders draw.
+struct SkyRecord
+{
+	float sunDir[4];
+	float sunCore[4];
+	float sunCorona[4];
+	float skyTop[4];
+	float skyHorizon[4];
+	float fog[4];
+	float camRight[4];
+	float camUp[4];
+	float camAt[4];
+	float viewWindow[4];	// x, y: half extents at z=1; z: indoor
+	float skyParams[4];	// daylight, cloud cover, seconds, HDR target
+	float misc[4];		// exposure, HDR target, unused, unused
+};
+void skyDraw(const SkyRecord *sky);
+
 // Draws one instance header with the world matrix, for the game's renderer.
 void renderAtomic(Atomic *atomic);
 
