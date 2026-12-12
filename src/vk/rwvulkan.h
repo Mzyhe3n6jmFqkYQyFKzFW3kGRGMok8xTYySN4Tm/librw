@@ -37,6 +37,10 @@ typedef void *VkHandle;
 
 void registerPlatformPlugins(void);
 
+// The material effect's pipeline for this platform, registered when the driver
+// opens and put into matFXGlobals.pipelines[PLATFORM_VULKAN].
+void initMatFX(void);
+
 extern Device renderdevice;
 
 // What the device is, in the words of whatever adapter answered. The log line

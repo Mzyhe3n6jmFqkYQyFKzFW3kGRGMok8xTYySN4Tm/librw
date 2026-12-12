@@ -94,13 +94,8 @@ struct PipeEntry
 	VkPipeline pipeline;
 };
 
-static PipeEntry pipes[OBJ_PIPE_MAX];
-static uint32 numPipes;
-// The stock (lit) object pass has its own pipelines: a different vertex shader
-// reads the normal, so it is a different input layout as well as a different
-// program.
-static PipeEntry stockPipes[OBJ_PIPE_MAX];
-static uint32 numStockPipes;
+static PipeEntry pipes[NUM_OBJ_PROGRAMS][OBJ_PIPE_MAX];
+static uint32 numPipes[NUM_OBJ_PROGRAMS];
 
 // --- buffers -------------------------------------------------------------
 
@@ -169,18 +164,36 @@ cullMode(uint32 rw)
 }
 
 static VkPipeline
-createObjectPipeline(const PipeKey *key, bool32 stock)
+createObjectPipeline(const PipeKey *key, ObjProgram program)
 {
+	VkShaderModule vs = objVS;
+	VkShaderModule ps = objPS;
+	const char *vsEntry = "VSMain";
+	const char *psEntry = "PSMain";
+	if(program == PROGRAM_STOCK){
+		vs = stockVS;
+		ps = stockPS;
+	}else if(program == PROGRAM_MATFX){
+		// The effect's programs are compiled from their own source and carry
+		// their own entry points; asking for "VSMain" here is a pipeline that
+		// fails with "entry point not found" and a mesh that is simply absent.
+		matfxProgram(&vs, &ps);
+		vsEntry = "VSMatFX";
+		psEntry = "PSMatFX";
+	}
+	if(vs == VK_NULL_HANDLE || ps == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+
 	VkPipelineShaderStageCreateInfo stages[2];
 	memset(stages, 0, sizeof(stages));
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = stock ? stockVS : objVS;
-	stages[0].pName = "VSMain";
+	stages[0].module = vs;
+	stages[0].pName = vsEntry;
 	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = stock ? stockPS : objPS;
-	stages[1].pName = "PSMain";
+	stages[1].module = ps;
+	stages[1].pName = psEntry;
 
 	VkVertexInputBindingDescription binding;
 	binding.binding = 0;
@@ -195,7 +208,7 @@ createObjectPipeline(const PipeKey *key, bool32 stock)
 	attributes[numAttributes].format = VK_FORMAT_R32G32B32_SFLOAT;
 	attributes[numAttributes].offset = (uint32)offsetof(Im3DVertex, position);
 	numAttributes++;
-	if(stock){
+	if(program != PROGRAM_OBJ){
 		// The engine's lighting model reads the normal; the flat Im3D shader
 		// does not, and a pipeline that declares an input its shader ignores is
 		// a validation warning per pipeline.
@@ -309,8 +322,8 @@ createObjectPipeline(const PipeKey *key, bool32 stock)
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	VkResult r = vkCreateGraphicsPipelines(vk.dev, VK_NULL_HANDLE, 1, &info, nil, &pipeline);
 	if(r != VK_SUCCESS){
-		logLine("object pipeline creation failed: %d (topology %u blend %u/%u z %u/%u cull %u)\n",
-		        (int)r, key->topology, key->srcBlend, key->dstBlend,
+		logLine("object pipeline creation failed: %d (program %d topology %u blend %u/%u z %u/%u cull %u)\n",
+		        (int)r, (int)program, key->topology, key->srcBlend, key->dstBlend,
 		        key->zWrite, key->zTest, key->cull);
 		return VK_NULL_HANDLE;
 	}
@@ -318,14 +331,15 @@ createObjectPipeline(const PipeKey *key, bool32 stock)
 }
 
 static VkPipeline
-pipelineFor(uint32 topology, bool32 stock)
+pipelineFor(uint32 topology, ObjProgram program)
 {
 	// The state comes from the cache the engine fills, with the two fields the
 	// reference backend pins: no culling (the map was proven with it off, and a
 	// winding mistake is invisible that way) and depth test on. The blend and
 	// the depth write are the engine's: a shadow quad is source-alpha over
 	// inverse and writes no depth, and drawing it opaque is what turns the
-	// street's shadows into black holes.
+	// street's shadows into black holes. The effect pins its own source blend
+	// before it asks, because its pixel half premultiplies both passes.
 	PipeKey key;
 	key.topology = topology;
 	key.srcBlend = (uint32)stateCache.srcBlend;
@@ -334,8 +348,8 @@ pipelineFor(uint32 topology, bool32 stock)
 	key.zTest = 1;
 	key.cull = CULLNONE;
 
-	PipeEntry *cache = stock ? stockPipes : pipes;
-	uint32 *count = stock ? &numStockPipes : &numPipes;
+	PipeEntry *cache = pipes[program];
+	uint32 *count = &numPipes[program];
 
 	for(uint32 i = 0; i < *count; i++)
 		if(cache[i].key.topology == key.topology &&
@@ -350,12 +364,12 @@ pipelineFor(uint32 topology, bool32 stock)
 		static bool32 said;
 		if(!said){
 			said = 1;
-			logLine("object pipeline cache is full (%d); later states reuse the first\n",
-			        OBJ_PIPE_MAX);
+			logLine("object pipeline cache is full (%d) for program %d; later states reuse the first\n",
+			        OBJ_PIPE_MAX, (int)program);
 		}
 		return cache[0].pipeline;
 	}
-	VkPipeline pipeline = createObjectPipeline(&key, stock);
+	VkPipeline pipeline = createObjectPipeline(&key, program);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 	cache[*count].key = key;
@@ -414,7 +428,7 @@ fillConstants(ObjectConstants *c, const float *combined, RGBA colour, bool32 tex
 static bool32
 bindObject(const float *combined, RGBA colour, Raster *texture, uint32 topology)
 {
-	VkPipeline pipeline = pipelineFor(topology, 0);
+	VkPipeline pipeline = pipelineFor(topology, PROGRAM_OBJ);
 	if(pipeline == VK_NULL_HANDLE)
 		return 0;
 	vkCmdBindPipeline(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -427,28 +441,32 @@ bindObject(const float *combined, RGBA colour, Raster *texture, uint32 topology)
 	fillConstants(&c, combined, colour, textured);
 
 	uint8 *cpu;
-	uint32 offset = vkAllocConstants(sizeof(c), &cpu);
+	uint32 offset[2];
+	offset[0] = vkAllocConstants(sizeof(c), &cpu);
 	memcpy(cpu, &c, sizeof(c));
+	MatFXConstants *effect;
+	offset[1] = vkAllocMatFXConstants(&effect);
 
-	VkDescriptorSet textureSet = textureSetFor(texture);
+	VkDescriptorSet textureSet = textureSetFor(texture, nil);
 	if(textureSet == VK_NULL_HANDLE)
 		return 0;
 	VkDescriptorSet sets[3] = { vk.paramsSet, textureSet, samplerSetForState() };
 	vkCmdBindDescriptorSets(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS,
-	                        vk.pipeLayout, 0, 3, sets, 1, &offset);
+	                        vk.pipeLayout, 0, 3, sets, 2, offset);
 	return 1;
 }
 
 // --- the stock (lit) object pass -----------------------------------------
 
 // The part of the record that does not change per mesh: the matrices, the
-// ambient, the frame's lights and the fog. Filled once per atomic.
+// ambient, the frame's lights and the fog. Filled once per atomic, and shared
+// with the material effect, whose program reads the same block.
 static StockConstants stockBase;
 
 // Eight of each, the way `WorldLights` is written by enumerateLights and read
 // by the Direct3D 9 uploader.
-static void
-fillStockBase(Atomic *atomic, const RawMatrix *world, const float *combined, Camera *cam)
+void
+stockBeginAtomic(Atomic *atomic, const RawMatrix *world, const float *combined, Camera *cam)
 {
 	memset(&stockBase, 0, sizeof(stockBase));
 	memcpy(stockBase.combinedMat, combined, sizeof(stockBase.combinedMat));
@@ -575,10 +593,14 @@ fillStockBase(Atomic *atomic, const RawMatrix *world, const float *combined, Cam
 	}
 }
 
-static bool32
-bindStockMesh(Material *m, Raster *texture, uint32 topology)
+// One mesh's state: the program, the block built from `stockBase` and this
+// material, the two textures and, for the material effect, its own constants.
+// `effects` may be nil; `env` is the second texture and may be nil as well.
+bool32
+stockBindMesh(Material *m, Raster *texture, Raster *env,
+              const MatFXConstants *effects, uint32 topology, ObjProgram program)
 {
-	VkPipeline pipeline = pipelineFor(topology, 1);
+	VkPipeline pipeline = pipelineFor(topology, program);
 	if(pipeline == VK_NULL_HANDLE)
 		return 0;
 	vkCmdBindPipeline(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -606,15 +628,20 @@ bindStockMesh(Material *m, Raster *texture, uint32 topology)
 	c.alphaParams[3] = 0.0f;
 
 	uint8 *cpu;
-	uint32 offset = vkAllocConstants(sizeof(c), &cpu);
+	uint32 offset[2];
+	offset[0] = vkAllocConstants(sizeof(c), &cpu);
 	memcpy(cpu, &c, sizeof(c));
+	MatFXConstants *effect;
+	offset[1] = vkAllocMatFXConstants(&effect);
+	if(effects)
+		memcpy(effect, effects, sizeof(*effect));
 
-	VkDescriptorSet textureSet = textureSetFor(texture);
+	VkDescriptorSet textureSet = textureSetFor(texture, env);
 	if(textureSet == VK_NULL_HANDLE)
 		return 0;
 	VkDescriptorSet sets[3] = { vk.paramsSet, textureSet, samplerSetForState() };
 	vkCmdBindDescriptorSets(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS,
-	                        vk.pipeLayout, 0, 3, sets, 1, &offset);
+	                        vk.pipeLayout, 0, 3, sets, 2, offset);
 	return 1;
 }
 
@@ -690,7 +717,8 @@ im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 {
 	im3dValid = 0;
 	(void)flags;	// lighting and vertex layout flags are not used yet
-	if(!vk.real || vertices == nil || numVertices <= 0 || numPipes == 0 && objVS == VK_NULL_HANDLE)
+	if(!vk.real || vertices == nil || numVertices <= 0 ||
+	   numPipes[PROGRAM_OBJ] == 0 && objVS == VK_NULL_HANDLE)
 		return;
 	if(numVertices > MAX_IM3D_VERTICES)
 		return;
@@ -899,7 +927,7 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	RawMatrix::mult(&combined, &worldview, &cam->devProj);
 	const float *combinedf = (const float*)&combined;
 
-	fillStockBase(atomic, &world, combinedf, cam);
+	stockBeginAtomic(atomic, &world, combinedf, cam);
 
 	VkDeviceSize vertexOffset = 0;
 	VkBuffer vertexBuffer = (VkBuffer)header->vertexBuffer;
@@ -917,7 +945,7 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		if(m == nil)
 			continue;
 		Raster *raster = m->texture ? m->texture->raster : nil;
-		if(!bindStockMesh(m, raster, topology))
+		if(!stockBindMesh(m, raster, nil, nil, topology, PROGRAM_STOCK))
 			continue;
 		// The indices were rebased on the mesh's first vertex at instance time,
 		// so the draw puts that vertex back: without it every mesh whose range
@@ -1079,8 +1107,26 @@ objOpen(void)
 	if(vkCreateShaderModule(vk.dev, &info, nil, &stockPS) != VK_SUCCESS)
 		return 0;
 
-	numPipes = 0;
-	numStockPipes = 0;
+	for(uint32 program = 0; program < NUM_OBJ_PROGRAMS; program++)
+		numPipes[program] = 0;
+	objWarmPipelines(PROGRAM_OBJ);
+	objWarmPipelines(PROGRAM_STOCK);
+	// The material effect's program belongs to vkmatfx.cpp, which may open
+	// before or after this: warm it only once its modules are there.
+	VkShaderModule matfxvs, matfxps;
+	matfxProgram(&matfxvs, &matfxps);
+	if(matfxvs != VK_NULL_HANDLE && matfxps != VK_NULL_HANDLE)
+		objWarmPipelines(PROGRAM_MATFX);
+
+	logLine("object pass ready: %u pipelines (Im3D), %u (stock), %u (matfx)\n",
+	        numPipes[PROGRAM_OBJ], numPipes[PROGRAM_STOCK],
+	        numPipes[PROGRAM_MATFX]);
+	return 1;
+}
+
+void
+objWarmPipelines(ObjProgram program)
+{
 	// The two states every frame reaches: opaque geometry (depth test and write,
 	// no blend) and a cut-out that blends. Creating them here means the first
 	// map frame does not stall on a pipeline compile.
@@ -1093,28 +1139,29 @@ objOpen(void)
 	stateCache.zWrite = 1;
 	stateCache.zTest = 1;
 	stateCache.cullMode = CULLNONE;
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 0);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 1);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 1);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, program);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, program);
+	if(program == PROGRAM_OBJ)
+		pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, program);
 
 	stateCache.srcBlend = BLENDSRCALPHA;
 	stateCache.destBlend = BLENDINVSRCALPHA;
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 1);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 1);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, program);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, program);
+
+	if(program == PROGRAM_MATFX){
+		// The effect premultiplies both of its passes, so it is drawn with a
+		// source blend of one over inverse source alpha.
+		stateCache.srcBlend = BLENDONE;
+		pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, program);
+		pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, program);
+	}
 
 	stateCache.srcBlend = savedSrc;
 	stateCache.destBlend = savedDst;
 	stateCache.zWrite = savedZWrite;
 	stateCache.zTest = savedZTest;
 	stateCache.cullMode = savedCull;
-
-	logLine("object pass ready: %u pipelines (Im3D), %u (stock)\n", numPipes,
-	        numStockPipes);
-	return 1;
 }
 
 void
@@ -1122,12 +1169,14 @@ objClose(void)
 {
 	if(vk.dev == VK_NULL_HANDLE)
 		return;
-	for(uint32 i = 0; i < numPipes; i++)
-		if(pipes[i].pipeline){
-			vkDestroyPipeline(vk.dev, pipes[i].pipeline, nil);
-			pipes[i].pipeline = VK_NULL_HANDLE;
-		}
-	numPipes = 0;
+	for(uint32 program = 0; program < NUM_OBJ_PROGRAMS; program++){
+		for(uint32 i = 0; i < numPipes[program]; i++)
+			if(pipes[program][i].pipeline){
+				vkDestroyPipeline(vk.dev, pipes[program][i].pipeline, nil);
+				pipes[program][i].pipeline = VK_NULL_HANDLE;
+			}
+		numPipes[program] = 0;
+	}
 	if(objVS){ vkDestroyShaderModule(vk.dev, objVS, nil); objVS = VK_NULL_HANDLE; }
 	if(objPS){ vkDestroyShaderModule(vk.dev, objPS, nil); objPS = VK_NULL_HANDLE; }
 }

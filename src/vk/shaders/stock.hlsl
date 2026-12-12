@@ -15,37 +15,8 @@
 //     shader (Vulkan has no fixed-function alpha test) with the same
 //     three-value encoding the other new backends use.
 
-struct Light
-{
-	float4 color;		// rgb and radius
-	float4 position;	// xyz and -cos(cone angle)
-	float4 direction;	// xyz and falloff clamp
-};
-
-cbuffer Stock : register(b0)
-{
-	float4x4 combinedMat;	// world * view * proj
-	float4x4 worldMat;	// the atomic's own frame
-	float4x4 normalMat;	// the same, as the normal matrix
-	float4 matCol;
-	float4 surfProps;	// x ambient, y specular, z diffuse
-	float4 fogData;		// start, end, range, disable
-	float4 ambientLight;
-	float4 lightCounts;	// x directionals, y points, z spots
-	float4 firstLight;	// x directionals, y points, z spots (indices)
-	Light lights[8];
-	float4 fogColour;
-	float4 alphaParams;	// func, ref, has texture, 0
-};
-
-#define surfAmbient (surfProps.x)
-#define surfSpecular (surfProps.y)
-#define surfDiffuse (surfProps.z)
-
-#define fogStart (fogData.x)
-#define fogEnd (fogData.y)
-#define fogRange (fogData.z)
-#define fogDisable (fogData.w)
+// The cbuffer, the light record and the arithmetic every object program shares.
+#include "stockblock.h"
 
 struct VS_in
 {
@@ -67,39 +38,6 @@ struct VS_out
 	float4 Color : COLOR0;
 };
 
-float3 DoDirLight(Light L, float3 N)
-{
-	float l = max(0.0, dot(N, -L.direction.xyz));
-	return l*L.color.xyz;
-}
-
-float3 DoPointLight(Light L, float3 V, float3 N)
-{
-	// As on PS2
-	float3 dir = V - L.position.xyz;
-	float dist = length(dir);
-	float atten = max(0.0, (1.0 - dist/L.color.w));
-	float l = max(0.0, dot(N, -normalize(dir)));
-	return l*L.color.xyz*atten;
-}
-
-float3 DoSpotLight(Light L, float3 V, float3 N)
-{
-	// As on PS2
-	float3 dir = V - L.position.xyz;
-	float dist = length(dir);
-	float atten = max(0.0, (1.0 - dist/L.color.w));
-	dir /= dist;
-	float l = max(0.0, dot(N, -dir));
-	float pcos = dot(dir, L.direction.xyz);	// cos to point
-	float ccos = -L.position.w;		// cos of cone
-	float falloff = (pcos - ccos)/(1.0 - ccos);
-	if(falloff < 0)	// outside of cone
-		l = 0;
-	l *= max(falloff, L.direction.w);	// falloff clamp
-	return l*L.color.xyz*atten;
-}
-
 VS_out VSMain(VS_in input)
 {
 	VS_out output;
@@ -113,26 +51,8 @@ VS_out VSMain(VS_in input)
 
 	output.TexCoord0.xy = input.TexCoord;
 
-	output.Color = input.Prelight;
-	output.Color.rgb += ambientLight.rgb*surfAmbient;
-
-	int i;
-	int numDir = (int)lightCounts.x;
-	int numPoint = (int)lightCounts.y;
-	int numSpot = (int)lightCounts.z;
-	int firstDir = (int)firstLight.x;
-	int firstPoint = (int)firstLight.y;
-	int firstSpot = (int)firstLight.z;
-
-	for(i = 0; i < numDir; i++)
-		output.Color.xyz += DoDirLight(lights[i + firstDir], Normal)*surfDiffuse;
-	for(i = 0; i < numPoint; i++)
-		output.Color.xyz += DoPointLight(lights[i + firstPoint], Vertex, Normal)*surfDiffuse;
-	for(i = 0; i < numSpot; i++)
-		output.Color.xyz += DoSpotLight(lights[i + firstSpot], Vertex, Normal)*surfDiffuse;
-
 	// PS2 clamps before the material colour
-	output.Color = clamp(output.Color, 0.0, 1.0);
+	output.Color = clamp(LitColour(input.Prelight, Vertex, Normal), 0.0, 1.0);
 	output.Color *= matCol;
 
 	output.TexCoord0.z = clamp((output.Position.w - fogEnd)*fogRange, fogDisable, 1.0);

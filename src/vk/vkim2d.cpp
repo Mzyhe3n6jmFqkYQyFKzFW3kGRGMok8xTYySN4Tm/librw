@@ -95,30 +95,53 @@ createHostBuffer(uint64 size, VkBufferUsageFlags usage, VkDeviceMemory *memory,
 static bool32
 createSetLayouts(void)
 {
-	VkDescriptorSetLayoutBinding bindings[1];
+	VkDescriptorSetLayoutBinding bindings[2];
 	VkDescriptorSetLayoutCreateInfo info;
 
 	// Set 0: the frame's constants, read with a dynamic offset out of a ring.
+	// Two bindings, because the material effect's program reads the stock block
+	// and its own: binding 0 is the draw's 704-byte block, binding 1 the
+	// effect's 112. A draw that is not an effect still binds both descriptors;
+	// its shader simply does not name the second one.
 	memset(bindings, 0, sizeof(bindings));
-	bindings[0].binding = 0;
-	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-	bindings[0].descriptorCount = 1;
-	bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;
+	for(uint32 i = 0; i < 2; i++){
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT;
+	}
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	info.bindingCount = 1;
+	info.bindingCount = 2;
 	info.pBindings = bindings;
 	if(vkCreateDescriptorSetLayout(vk.dev, &info, nil, &vk.setLayouts[DESC_SET_PARAMS]) != VK_SUCCESS)
 		return 0;
 
-	// Set 1: the draw's texture.
-	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	// Set 1: the draw's textures. Binding 0 is the diffuse texture every
+	// program knows; binding 1 is the material effect's second one - the
+	// environment map - and a draw that has none binds white there.
+	memset(bindings, 0, sizeof(bindings));
+	for(uint32 i = 0; i < 2; i++){
+		bindings[i].binding = i;
+		bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		bindings[i].descriptorCount = 1;
+		bindings[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	}
+	info.bindingCount = 2;
+	info.pBindings = bindings;
 	if(vkCreateDescriptorSetLayout(vk.dev, &info, nil, &vk.setLayouts[DESC_SET_TEXTURES]) != VK_SUCCESS)
 		return 0;
 
-	// Set 2: the draw's sampler.
+	// Set 2: the draw's sampler. One sampler serves both images: the effect
+	// samples its environment map with the state the diffuse texture was drawn
+	// with, the way Direct3D 9 leaves stage 1 at the engine's state.
+	memset(bindings, 0, sizeof(bindings));
+	bindings[0].binding = 0;
 	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	bindings[0].descriptorCount = 1;
+	bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	info.bindingCount = 1;
+	info.pBindings = bindings;
 	if(vkCreateDescriptorSetLayout(vk.dev, &info, nil, &vk.setLayouts[DESC_SET_SAMPLERS]) != VK_SUCCESS)
 		return 0;
 	return 1;
@@ -402,7 +425,7 @@ im2dOpen(void)
 	// reset, so they live in a pool of their own.
 	VkDescriptorPoolSize sizes[2];
 	sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-	sizes[0].descriptorCount = 1;
+	sizes[0].descriptorCount = 2;	// the draw's block and the effect's
 	sizes[1].type = VK_DESCRIPTOR_TYPE_SAMPLER;
 	sizes[1].descriptorCount = NUM_SAMPLER_STATES;
 	VkDescriptorPoolCreateInfo poolInfo;
@@ -423,23 +446,31 @@ im2dOpen(void)
 	if(vkAllocateDescriptorSets(vk.dev, &allocInfo, &vk.paramsSet) != VK_SUCCESS)
 		return 0;
 
-	VkDescriptorBufferInfo bufferInfo;
-	bufferInfo.buffer = vk.constRing.buffer;
-	bufferInfo.offset = 0;
+	VkDescriptorBufferInfo bufferInfo[2];
+	memset(bufferInfo, 0, sizeof(bufferInfo));
+	bufferInfo[0].buffer = vk.constRing.buffer;
+	bufferInfo[0].offset = 0;
 	// One block's worth, and the block is the largest record a pass binds: the
 	// stock object pass needs 704 bytes (matrices, lights, material, fog), and a
 	// range smaller than the block leaves everything past it reading zeros -
 	// which looks like "unlit and untextured", not like an error.
-	bufferInfo.range = 768;
-	VkWriteDescriptorSet write;
-	memset(&write, 0, sizeof(write));
-	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	write.dstSet = vk.paramsSet;
-	write.dstBinding = 0;
-	write.descriptorCount = 1;
-	write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-	write.pBufferInfo = &bufferInfo;
-	vkUpdateDescriptorSets(vk.dev, 1, &write, 0, nil);
+	bufferInfo[0].range = 768;
+	// The effect's block is its own range, and it has to be as large as the
+	// block (112 bytes) for the same reason.
+	bufferInfo[1].buffer = vk.constRing.buffer;
+	bufferInfo[1].offset = 0;
+	bufferInfo[1].range = 256;
+	VkWriteDescriptorSet write[2];
+	memset(write, 0, sizeof(write));
+	for(uint32 i = 0; i < 2; i++){
+		write[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write[i].dstSet = vk.paramsSet;
+		write[i].dstBinding = i;
+		write[i].descriptorCount = 1;
+		write[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+		write[i].pBufferInfo = &bufferInfo[i];
+	}
+	vkUpdateDescriptorSets(vk.dev, 2, write, 0, nil);
 
 	for(uint32 i = 0; i < NUM_SAMPLER_STATES; i++){
 		VkDescriptorSetAllocateInfo samplerAlloc;
@@ -470,7 +501,7 @@ im2dOpen(void)
 	for(uint32 i = 0; i < NUM_BUFFERS; i++){
 		VkDescriptorPoolSize texSize;
 		texSize.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-		texSize.descriptorCount = MAX_DESC_SETS_PER_FRAME;
+		texSize.descriptorCount = 2*MAX_DESC_SETS_PER_FRAME;
 		VkDescriptorPoolCreateInfo texPool;
 		memset(&texPool, 0, sizeof(texPool));
 		texPool.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -552,8 +583,20 @@ vkAllocConstants(uint32 size, uint8 **cpu)
 	return allocConstants(size, cpu);
 }
 
-static uint32
-setConstants(void)
+uint32
+vkAllocMatFXConstants(MatFXConstants **block)
+{
+	uint8 *cpu;
+	uint32 offset = allocConstants(MATFX_CONSTANTS_SIZE, &cpu);
+	memset(cpu, 0, MATFX_CONSTANTS_SIZE);
+	*block = (MatFXConstants*)cpu;
+	return offset;
+}
+
+// The two dynamic offsets a draw binds: the draw's block, and the material
+// effect's - which is a zeroed block unless the draw is an effect.
+static void
+setConstants(uint32 *offsets)
 {
 	Camera *cam = (Camera*)engine->currentCamera;
 	float32 w = 640.0f, h = 480.0f;
@@ -606,9 +649,11 @@ setConstants(void)
 	c[19] = 0.0f;
 
 	uint8 *cpu;
-	uint32 offset = allocConstants(80, &cpu);
+	offsets[0] = allocConstants(80, &cpu);
 	memcpy(cpu, c, 80);
-	return offset;
+
+	MatFXConstants *effect;
+	offsets[1] = vkAllocMatFXConstants(&effect);
 }
 
 // Which of the four samplers the state cache asks for: point/linear x
@@ -627,27 +672,38 @@ samplerSetForState(void)
 	return vk.samplerSets[samplerStateOf()];
 }
 
-// One draw's texture: a set from the frame's pool, with the image in the layout
-// the descriptor promises. Both the 2D and the object path come through here,
-// so a texture is transitioned in one place and cannot be sampled undefined by
-// one path after the other path fixed it.
-VkDescriptorSet
-textureSetFor(Raster *tex)
+// The view one slot of a draw samples, put into the read layout here if it is
+// not already in it. Both slots come through this, so a texture cannot be
+// sampled undefined by one after the other path fixed it.
+static VkImageView
+sampleView(Raster *tex)
 {
-	VkImageView view = whiteView;
 	if(tex && tex->type != Raster::CAMERA){
 		RasterExt *ext = getRasterExt(tex);
 		if(ext && ext->view){
-			view = (VkImageView)ext->view;
 			if(ext->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
 				transitionImage(vk.cmd[vk.frame], (VkImage)ext->image,
 				                (VkImageLayout)ext->layout,
 				                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 				ext->layout = (int32)VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 			}
+			return (VkImageView)ext->view;
 		}
 	}
-	if(view == VK_NULL_HANDLE)
+	return whiteView;
+}
+
+// One draw's textures: a set from the frame's pool, with both images in the
+// layout the descriptor promises. Both paths come through here, so a texture is
+// transitioned in one place. `env` is the material effect's second image, and a
+// draw that has none gets white, which multiplies the effect away.
+VkDescriptorSet
+textureSetFor(Raster *tex, Raster *env)
+{
+	VkImageView views[2];
+	views[0] = sampleView(tex);
+	views[1] = sampleView(env);
+	if(views[0] == VK_NULL_HANDLE || views[1] == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 
 	VkDescriptorSetAllocateInfo allocInfo;
@@ -667,19 +723,21 @@ textureSetFor(Raster *tex)
 		return VK_NULL_HANDLE;
 	}
 
-	VkDescriptorImageInfo imageInfo;
-	memset(&imageInfo, 0, sizeof(imageInfo));
-	imageInfo.imageView = view;
-	imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkWriteDescriptorSet write;
-	memset(&write, 0, sizeof(write));
-	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	write.dstSet = set;
-	write.dstBinding = 0;
-	write.descriptorCount = 1;
-	write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-	write.pImageInfo = &imageInfo;
-	vkUpdateDescriptorSets(vk.dev, 1, &write, 0, nil);
+	VkDescriptorImageInfo imageInfo[2];
+	VkWriteDescriptorSet write[2];
+	memset(imageInfo, 0, sizeof(imageInfo));
+	memset(write, 0, sizeof(write));
+	for(uint32 i = 0; i < 2; i++){
+		imageInfo[i].imageView = views[i];
+		imageInfo[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		write[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		write[i].dstSet = set;
+		write[i].dstBinding = i;
+		write[i].descriptorCount = 1;
+		write[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+		write[i].pImageInfo = &imageInfo[i];
+	}
+	vkUpdateDescriptorSets(vk.dev, 2, write, 0, nil);
 	return set;
 }
 
@@ -749,7 +807,8 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	memcpy(vk.vertexRing.ptr + vertexOffset, vertices, (size_t)numVertices*sizeof(Im2DVertex));
 	vk.vertexRing.used += bytes;
 
-	uint32 constOffset = setConstants();
+	uint32 constOffset[2];
+	setConstants(constOffset);
 
 	uint32 topology = topologyOf(primType);
 	bool32 additive = stateCache.srcBlend == BLENDONE && stateCache.destBlend == BLENDONE;
@@ -763,14 +822,13 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	vkCmdBindVertexBuffers(vk.cmd[vk.frame], 0, 1, &vk.vertexRing.buffer, &offset);
 
 	// The texture's set, written for this draw out of the frame's pool.
-	VkDescriptorSet textureSet = textureSetFor(stateCache.texture);
+	VkDescriptorSet textureSet = textureSetFor(stateCache.texture, nil);
 	if(textureSet == VK_NULL_HANDLE)
 		return;
 
 	VkDescriptorSet sets[3] = { vk.paramsSet, textureSet, samplerSetForState() };
-	uint32 dynamicOffset = constOffset;
 	vkCmdBindDescriptorSets(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS,
-	                        vk.pipeLayout, 0, 3, sets, 1, &dynamicOffset);
+	                        vk.pipeLayout, 0, 3, sets, 2, constOffset);
 
 	int32 count = numVertices;
 	switch(primType){

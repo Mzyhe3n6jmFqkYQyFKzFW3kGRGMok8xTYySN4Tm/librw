@@ -40,13 +40,28 @@ enum { MAX_IM2D_INDICES = 10000 };
 // the only thing about the shaders the C++ side has to remember.
 enum
 {
-	DESC_SET_PARAMS = 0,	// the frame's constants, one dynamic-offset binding
+	DESC_SET_PARAMS = 0,	// the frame's constants: binding 0 the draw's block,
+	                        // binding 1 the material effect's
 	DESC_SET_TEXTURES = 1,	// the draw's texture
 	DESC_SET_SAMPLERS = 2,	// one immutable set per sampler state
 
 	NUM_SAMPLER_STATES = 4,	// clamp/wrap x point/linear
 	MAX_DESC_SETS_PER_FRAME = 2048,
 };
+
+// The second dynamic block of the parameters set. The stock block at binding 0
+// is 704 bytes and carries the whole lit object pass; the material effect puts
+// what is only its own in a block of its own at binding 1, because a program
+// that reads both - the environment map does - takes two dynamic offsets out
+// of one set. The field order here is matfx.hlsl's cbuffer, field for field.
+struct MatFXConstants
+{
+	float texMat[16];	// inverse camera (position zeroed) * normal2texcoord
+	float colorClamp[4];	// zero when the light is applied, one when it is not
+	float envColor[4];	// the material colour, or the effect's own
+	float fxparams[4];	// x coefficient, y disable framebuffer alpha
+};
+enum { MATFX_CONSTANTS_SIZE = 112 };
 
 // A mapped ring: host-visible memory the CPU writes and the GPU reads through
 // one buffer. The frame resets the offset, and the fence for that frame is what
@@ -243,11 +258,41 @@ void im3dRenderPrimitive(PrimitiveType primType);
 void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);
 void im3dEnd(void);
 
-// A descriptor set for one draw's texture, written into the frame's pool. Nil
-// when the pool is exhausted. The image is put into the read layout here if it
-// is not already in it, which is what keeps a texture that arrived mid-frame
-// sampleable.
-VkDescriptorSet textureSetFor(Raster *tex);
+// Which object program a pipeline draws with: the flat one Im3D uses, the
+// engine's lit one, and the material effect's environment map. They differ by
+// program only - the vertex layout, the descriptor sets and the state cache are
+// the same - which is why one cache key serves all three.
+enum ObjProgram
+{
+	PROGRAM_OBJ = 0,
+	PROGRAM_STOCK,
+	PROGRAM_MATFX,
+	NUM_OBJ_PROGRAMS
+};
+
+// The two halves of an object draw, shared with vkmatfx.cpp: the per-atomic
+// block that every mesh in it reuses, and the per-mesh bind. `effects` is the
+// material effect's block and may be nil, `env` its second texture.
+void stockBeginAtomic(Atomic *atomic, const RawMatrix *world,
+                      const float *combined, Camera *cam);
+bool32 stockBindMesh(Material *m, Raster *texture, Raster *env,
+                     const MatFXConstants *effects, uint32 topology,
+                     ObjProgram program);
+
+// Builds the pipelines an object program reaches in the states a frame actually
+// draws with, so the first frame that needs one does not compile it mid-frame.
+void objWarmPipelines(ObjProgram program);
+
+// The material effect's shader modules, created by vkmatfx.cpp when the driver
+// opens and read here when a pipeline for PROGRAM_MATFX is built. Either may be
+// nil, which means the effect has no program yet.
+void matfxProgram(VkShaderModule *vs, VkShaderModule *ps);
+
+// A descriptor set for one draw's textures, written into the frame's pool. Nil
+// when the pool is exhausted. Both images are put into the read layout here if
+// they are not already, which is what keeps a texture that arrived mid-frame
+// sampleable; `env` is the material effect's second image and may be nil.
+VkDescriptorSet textureSetFor(Raster *tex, Raster *env);
 
 // The sampler the state cache asks for: point/linear x clamp/wrap.
 VkDescriptorSet samplerSetForState(void);
@@ -255,6 +300,11 @@ VkDescriptorSet samplerSetForState(void);
 // A block of the frame's constant ring, 256-byte aligned as a dynamic offset
 // requires. The block is the caller's to fill.
 uint32 vkAllocConstants(uint32 size, uint8 **cpu);
+
+// A block of the same ring for the draw's material-effect parameters, zeroed:
+// a draw that is not an effect binds the descriptor too, because the set layout
+// carries the binding whether or not the program reads it.
+uint32 vkAllocMatFXConstants(MatFXConstants **block);
 
 }	// namespace vulkan
 }	// namespace rw
