@@ -139,11 +139,17 @@ void*
 createIndexBuffer(uint32 length, bool dynamic)
 {
 #ifdef RW_D3D9
-	IDirect3DIndexBuffer9 *ibuf;
+	IDirect3DIndexBuffer9 *ibuf = nil;
+	HRESULT hr;
 	if(dynamic)
-		d3ddevice->CreateIndexBuffer(length, D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ibuf, 0);
+		hr = d3ddevice->CreateIndexBuffer(length, D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC, D3DFMT_INDEX16, D3DPOOL_DEFAULT, &ibuf, 0);
 	else
-		d3ddevice->CreateIndexBuffer(length, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ibuf, 0);
+		hr = d3ddevice->CreateIndexBuffer(length, D3DUSAGE_WRITEONLY, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ibuf, 0);
+	// A failed creation leaves the pointer alone, and it used to be uninitialised
+	// here: the check below then read whatever was in the slot and dereferenced
+	// it, which is a fault in the renderer, not a model without indices.
+	if(FAILED(hr))
+		return nil;
 	if(ibuf){
 		d3d9Globals.numIndexBuffers++;
 		D3DINDEXBUFFER_DESC desc;
@@ -206,11 +212,14 @@ void*
 createVertexBuffer(uint32 length, uint32 fvf, bool dynamic)
 {
 #ifdef RW_D3D9
-	IDirect3DVertexBuffer9 *vbuf;
+	IDirect3DVertexBuffer9 *vbuf = nil;
+	HRESULT hr;
 	if(dynamic)
-		d3ddevice->CreateVertexBuffer(length, D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC, fvf, D3DPOOL_DEFAULT, &vbuf, 0);
+		hr = d3ddevice->CreateVertexBuffer(length, D3DUSAGE_WRITEONLY|D3DUSAGE_DYNAMIC, fvf, D3DPOOL_DEFAULT, &vbuf, 0);
 	else
-		d3ddevice->CreateVertexBuffer(length, D3DUSAGE_WRITEONLY, fvf, D3DPOOL_MANAGED, &vbuf, 0);
+		hr = d3ddevice->CreateVertexBuffer(length, D3DUSAGE_WRITEONLY, fvf, D3DPOOL_MANAGED, &vbuf, 0);
+	if(FAILED(hr))
+		return nil;
 	if(vbuf){
 		d3d9Globals.numVertexBuffers++;
 		D3DVERTEXBUFFER_DESC desc;
@@ -765,6 +774,11 @@ rasterNumLevels(Raster *raster)
 	D3dRaster *natras = GETD3DRASTEREXT(raster);
 #ifdef RW_D3D9
 	IDirect3DTexture9 *tex = (IDirect3DTexture9*)natras->texture;
+	// A raster whose texture was never created - a failed allocation, or a raster
+	// that is not a texture at all - has no level count to report. One level of
+	// nothing is what the callers mean, and it is not a fault.
+	if(tex == nil)
+		return 1;
 	return tex->GetLevelCount();
 #else
 	RasterLevels *levels = (RasterLevels*)natras->texture;
