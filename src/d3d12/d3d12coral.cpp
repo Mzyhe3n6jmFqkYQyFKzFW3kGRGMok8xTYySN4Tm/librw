@@ -271,29 +271,20 @@ float CoralShadowDepth(float2 uv)
 	return shadowMap.SampleLevel(sampPoint, uv, 0);
 }
 
-// Five taps in a pentagon one and a half texels out, turned per pixel: the same
-// ring the Direct3D 9 shader takes, over a map that needs no decode.
-float CoralShadowRing(float2 uv, float2 texel, float depth)
+// Taps in a ring, turned per pixel. The width of the ring is the penumbra's:
+// crisp where the receiver and its blocker meet, wider as the gap between them
+// grows. A fixed ring is one softness everywhere, which is what makes a shadow
+// map read as a decal rather than as light.
+float CoralShadowRing(float2 uv, float2 texel, float depth, float spread)
 {
 	float ang = frac(sin(dot(uv, float2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
-	float sa, ca;
-	sincos(ang, sa, ca);
-	float2 r0 = float2(ca, sa) * 1.5;
-	float2 r1 = float2(ca * 0.30901699 - sa * 0.95105652,
-	                   sa * 0.30901699 + ca * 0.95105652) * 1.5;
-	float2 r2 = float2(ca * -0.80901699 - sa * 0.58778525,
-	                   sa * -0.80901699 + ca * 0.58778525) * 1.5;
-	float2 r3 = float2(ca * -0.80901699 - sa * -0.58778525,
-	                   sa * -0.80901699 + ca * -0.58778525) * 1.5;
-	float2 r4 = float2(ca * 0.30901699 - sa * -0.95105652,
-	                   sa * 0.30901699 + ca * -0.95105652) * 1.5;
 	float lit = 0.0;
-	lit += depth > CoralShadowDepth(uv + r0 * texel) ? 0.0 : 1.0;
-	lit += depth > CoralShadowDepth(uv + r1 * texel) ? 0.0 : 1.0;
-	lit += depth > CoralShadowDepth(uv + r2 * texel) ? 0.0 : 1.0;
-	lit += depth > CoralShadowDepth(uv + r3 * texel) ? 0.0 : 1.0;
-	lit += depth > CoralShadowDepth(uv + r4 * texel) ? 0.0 : 1.0;
-	return lit * 0.2;
+	[unroll] for(int i = 0; i < 8; i++){
+		float a = ang + (float)i * 0.78539816;
+		float2 o = float2(cos(a), sin(a)) * spread;
+		lit += depth > CoralShadowDepth(uv + o * texel) ? 0.0 : 1.0;
+	}
+	return lit * 0.125;
 }
 
 float CoralShadowFactorFar(float3 worldPos, float3 normal)
@@ -301,13 +292,37 @@ float CoralShadowFactorFar(float3 worldPos, float3 normal)
 	if(shadowTexel.w < 0.5)
 		return 1.0;
 	float texelWorld = shadowTexel.x * shadowDepth.z;
+	// One and a half texels along the normal, before the projection: the map's
+	// texel is what a receiver's own surface spans, and stepping off it is what
+	// keeps a caster from shadowing itself. Fixed, because a larger step is
+	// peter-panning - a car's shadow lifting off its tyres.
 	float3 sc = CoralShadowCoordOf(shadowRow0, shadowRow1, shadowRow2,
 	                               worldPos + normal * (texelWorld * 1.5));
 	if(any(sc < 0.0) || any(sc > 1.0))
 		return 1.0;
+	// The receiver's own depth spans texelWorld / N.L light-axis metres across
+	// one texel, so that is the bias its own gradient needs; the floor keeps a
+	// surface edge-on to the sun from asking for an unbounded one.
 	float cosSun = saturate(dot(normal, -shadowDirection.xyz));
-	float bias = (shadowBias.x + shadowBias.y * (1.0 - cosSun)) / shadowDepth.y;
-	return lerp(1.0, CoralShadowRing(sc.xy, shadowTexel.xy, sc.z - bias),
+	float bias = (shadowBias.x + shadowBias.y / max(cosSun, 0.1)) / shadowDepth.y;
+	float receiver = sc.z - bias;
+
+	// How far the nearest blocker is from the receiver: a penumbra grows with
+	// that gap, so a wheel's contact is a hard edge and the top of a wall's
+	// shadow is a hand's width of softness. Four taps find the blocker; the
+	// ring then spans the gap's own width, floored at a texel and a half.
+	float blocker = 1.0;
+	[unroll] for(int i = 0; i < 4; i++){
+		float a = 0.78539816 * 2.0 * (float)i + 0.4;
+		blocker = min(blocker,
+		              CoralShadowDepth(sc.xy + float2(cos(a), sin(a)) *
+		                               shadowTexel.xy * 1.5));
+	}
+	float gap = max(receiver - blocker, 0.0) * shadowDepth.y;
+	float penumbra = min(gap * 0.12, 1.5);
+	float spread = 1.5 + penumbra * (1.0 / texelWorld);
+
+	return lerp(1.0, CoralShadowRing(sc.xy, shadowTexel.xy, receiver, spread),
 	            shadowDirection.w);
 }
 
@@ -1356,13 +1371,20 @@ shadowBegin(int32 resolution, const float rows[12])
 }
 
 static void
-shadowDrawGeometry(InstanceDataHeader *header, InstanceMesh *mesh)
+shadowDrawGeometry(InstanceDataHeader *header, InstanceMesh *mesh,
+                   uint32 ringOffset)
 {
 	if(header == nil || mesh == nil)
 		return;
 	D3D12_VERTEX_BUFFER_VIEW vb;
-	vb.BufferLocation = header->vertexBuffer->GetGPUVirtualAddress();
-	vb.SizeInBytes = header->totalNumVertex*header->stride;
+	if(ringOffset == NO_RING_OFFSET){
+		vb.BufferLocation = header->vertexBuffer->GetGPUVirtualAddress();
+		vb.SizeInBytes = header->totalNumVertex*header->stride;
+	}else{
+		vb.BufferLocation =
+			d12.vertexRing->GetGPUVirtualAddress() + ringOffset;
+		vb.SizeInBytes = mesh->numVertices*sizeof(Im3DVertex);
+	}
 	vb.StrideInBytes = header->stride;
 	d12.list->IASetVertexBuffers(0, 1, &vb);
 
@@ -1376,9 +1398,10 @@ shadowDrawGeometry(InstanceDataHeader *header, InstanceMesh *mesh)
 		? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
 		: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	// The index was rebased on the mesh's first vertex when the geometry was
-	// converted; BaseVertex puts it back.
+	// converted; BaseVertex puts it back. A ring draw starts at vertex zero.
 	d12.list->DrawIndexedInstanced(mesh->numIndices, 1, mesh->startIndex,
-	                               (INT)mesh->minVert, 0);
+	                               ringOffset == NO_RING_OFFSET ?
+	                                   (INT)mesh->minVert : 0, 0);
 	drawCalls++;
 }
 
@@ -1420,9 +1443,20 @@ shadowDrawAtomic(Atomic *atomic)
 	memcpy(constants+16, shadowRowsSrc, 12*sizeof(float));
 	d12.list->SetGraphicsRoot32BitConstants(0, 32, constants, 0);
 
+	// A skinned caster's vertex buffer is the bind pose; the pose is the
+	// hierarchy's. Deform it into the frame's ring the way the object pass does,
+	// or a walking ped casts the shadow of a mannequin standing still.
+	bool32 skinned = skinBeginAtomic(atomic, header);
 	InstanceMesh *inst = header->meshes;
-	for(uint32 i = 0; i < header->numMeshes; i++, inst++)
-		shadowDrawGeometry(header, inst);
+	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
+		if(skinned){
+			uint32 offset;
+			if(!skinUploadMesh(inst, &offset))
+				continue;
+			shadowDrawGeometry(header, inst, offset);
+		}else
+			shadowDrawGeometry(header, inst, NO_RING_OFFSET);
+	}
 }
 
 void
