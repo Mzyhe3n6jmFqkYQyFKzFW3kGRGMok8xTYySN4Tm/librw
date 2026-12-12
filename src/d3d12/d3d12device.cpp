@@ -348,7 +348,9 @@ reportValidation(void)
 						logged++;
 						FILE *f = fopen("d3d12-device.txt", "a");
 						if(f){
-							fprintf(f, "validation: %s\n", msg->pDescription);
+							fprintf(f, "validation (frame %u, scene %d): %s\n",
+							        (unsigned)d12.frameSerial,
+							        (int)hdrSceneIsOpen(), msg->pDescription);
 							fclose(f);
 						}
 					}
@@ -361,6 +363,12 @@ reportValidation(void)
 		}
 		infoQueue->ClearStoredMessages();
 	}
+}
+
+void
+d3d12ReportValidation(void)
+{
+	reportValidation();
 }
 
 static bool32

@@ -1060,6 +1060,22 @@ objSetTexture(int32 slot, Raster *raster)
 	textureSlots[slot] = srv;
 }
 
+// A scene draw outside the scene target is a frame whose world is missing: the
+// object pipeline is compiled for the float target, the bound RTV is the UNORM
+// backbuffer, and the debug layer drops every such draw. That is the "sea
+// frame" - sky, water, radar, no city - and it is a state bug, not a scene one,
+// so it is counted and named rather than left to a picture. Defined below with
+// the HDR state it reads.
+static uint32 outsideSceneDraws;
+// Shaded atomics drawn this frame, and the last completed frame's count. A
+// picture cannot tell a lit street from a sky, so the shutter records the
+// number: zero is a frame without a world, and that is the acceptance. Two
+// paths draw an object - Coral's shaded one and the default one - and the world
+// may take either, so both are counted.
+static uint32 frameWorldDraws, lastWorldDraws;
+static uint32 frameDefaultDraws, lastDefaultDraws;
+static void CheckSceneTarget(void);
+
 bool32
 objBeginAtomic(Atomic *atomic)
 {
@@ -1073,6 +1089,8 @@ objBeginAtomic(Atomic *atomic)
 		beginFrame();
 	if(!d12.frameOpen)
 		return 0;
+	CheckSceneTarget();
+	frameWorldDraws++;
 	if(!ensureFrameRecord())
 		return 0;
 
@@ -1811,6 +1829,49 @@ struct HdrState
 };
 static HdrState hdr;
 
+// The frame's own accounting: one begin and one resolve per frame, and a count
+// of scene draws that happened after the resolve. The last number is the one
+// that must stay zero; the first two say whether a frame opened twice.
+static uint32 hdrBegins, hdrResolves;
+static uint64 hdrResolveErrors;  // validation errors the resolve's own draws made
+
+static void
+CheckSceneTarget(void)
+{
+	if(!hdr.inScene)
+		outsideSceneDraws++;
+}
+
+bool32
+hdrSceneIsOpen(void)
+{
+	return hdr.inScene;
+}
+
+void
+hdrNoteSceneDraw(void)
+{
+	CheckSceneTarget();
+}
+
+uint32
+WorldDrawsThisFrame(void)
+{
+	return frameWorldDraws + frameDefaultDraws;
+}
+
+uint32
+WorldDrawsLastFrame(void)
+{
+	return lastWorldDraws + lastDefaultDraws;
+}
+
+void
+NoteDefaultDraw(void)
+{
+	frameDefaultDraws++;
+}
+
 static bool32
 hdrCreateTarget(int32 width, int32 height, int32 slot,
                 ID3D12Resource **out, D3D12_CPU_DESCRIPTOR_HANDLE *rtv,
@@ -2079,6 +2140,11 @@ hdrFrameBegin(void)
 	d12.list->RSSetScissorRects(1, &sc);
 	d12.sceneRTV = hdr.sceneRTV;
 	hdr.inScene = 1;
+	hdrBegins++;
+	lastWorldDraws = frameWorldDraws;
+	lastDefaultDraws = frameDefaultDraws;
+	frameWorldDraws = 0;
+	frameDefaultDraws = 0;
 	hdr.haveParams = 0;
 	hdr.exposure = 1.0f;
 	hdr.bloomStrength = 0.0f;
@@ -2157,6 +2223,48 @@ hdrResolve(void)
 	if(!d12.real || !d12.frameOpen || !hdr.inScene || hdr.scene == nil)
 		return;
 	hdr.inScene = 0;
+	hdrResolves++;
+
+	// Split the debug layer's report by phase: what the scene drew, and what the
+	// resolve draws. The format mismatch that costs a frame's world is one or the
+	// other, and this says which without a picture.
+	d3d12ReportValidation();
+	uint64 sceneErrors = validationErrors;
+
+	// Once a second: the frame's own numbers. `begins` and `resolves` are one
+	// each per healthy frame; `outside` is a scene draw that the resolve had
+	// already moved to the backbuffer, and any non-zero value there is a frame
+	// whose world the format check drops.
+	{
+		static uint32 lastLog;
+		static uint32 seenBegins, seenResolves, seenOutside;
+		static uint64 seenTotal;
+		static uint64 seenSceneErrors;
+		uint32 now = (uint32)GetTickCount64();
+		if(now - lastLog > 1000){
+			if(outsideSceneDraws != 0 || hdrBegins != hdrResolves + 1 ||
+			   validationErrors != seenTotal){
+				printf("d3d12 hdr frame: begin %u, resolve %u, outside-scene "
+				       "draws %u, validation errors total %llu (scene %llu, "
+				       "resolve %llu, display %llu), shaded atomics last frame "
+				       "%u (frame %u)\n",
+				       hdrBegins - seenBegins, hdrResolves - seenResolves,
+				       outsideSceneDraws - seenOutside,
+				       (unsigned long long)(validationErrors - seenTotal),
+				       (unsigned long long)(sceneErrors - seenSceneErrors),
+				       (unsigned long long)hdrResolveErrors,
+				       (unsigned long long)(validationErrors - sceneErrors -
+				                            hdrResolveErrors),
+				       lastWorldDraws, (uint32)d12.frameSerial);
+			}
+			seenBegins = hdrBegins;
+			seenResolves = hdrResolves;
+			seenOutside = outsideSceneDraws;
+			seenSceneErrors = sceneErrors;
+			seenTotal = validationErrors;
+			lastLog = now;
+		}
+	}
 
 	// The check that would have caught the Direct3D 9 bug on the day: the target
 	// the frame drew into at its end must be the one it drew into at its start.
@@ -2224,6 +2332,8 @@ hdrResolve(void)
 	              hdr.sceneSrv, bloom > 0.0f ? hdr.bloomSrv[0] : black);
 
 	d12.sceneRTV = d12.currentRTV;
+	d3d12ReportValidation();
+	hdrResolveErrors = validationErrors - sceneErrors;
 
 	// The 2D path draws after this into the backbuffer, and it needs the frame's
 	// depth: the radar's mask writes the near depth and its tiles are tested

@@ -51,6 +51,10 @@ extern uint64 framesPresented;
 extern uint64 fenceWaits;
 extern double lastFrameMs;	// CPU time from beginFrame to Present returning
 extern uint64 validationErrors;	// debug layer messages at error or corruption
+// Drains the debug layer's queue into the counters and the log. Called by the
+// device at the end of a frame, and by the HDR resolve on either side of its own
+// passes so a validation error can be attributed to the scene or to the resolve.
+void d3d12ReportValidation(void);
 extern uint64 validationWarnings;
 
 // The immediate-mode vertex, in the layout the rest of librw fills in: a screen
@@ -380,6 +384,20 @@ void objSetTexture(int32 slot, Raster *raster);
 // Starts a shaded atomic: binds the pipeline state for the current blend and
 // depth-write states, the frame record, the transform and the shadow map.
 // False when the atomic has no geometry to draw.
+// The float scene target is open between hdrFrameBegin and hdrResolve. A scene
+// draw issued outside it is drawn against the UNORM backbuffer with a float
+// pipeline, and the debug layer drops it: a frame with no world. The backend
+// counts those draws and says so once a second, so the condition is a number
+// instead of a picture to be explained.
+bool32 hdrSceneIsOpen(void);
+void hdrNoteSceneDraw(void);
+// Shaded atomics drawn this frame, and the last completed frame's count: zero is
+// a frame without a world, which no mean can report. Both object paths count:
+// Coral's shaded one and the default one, because the world can take either.
+uint32 WorldDrawsThisFrame(void);
+uint32 WorldDrawsLastFrame(void);
+void NoteDefaultDraw(void);
+
 bool32 objBeginAtomic(Atomic *atomic);
 void objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh);
 // The same draw for a mesh whose vertices are in the frame's ring at

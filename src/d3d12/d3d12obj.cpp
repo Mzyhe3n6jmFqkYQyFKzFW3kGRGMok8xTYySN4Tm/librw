@@ -831,6 +831,11 @@ void
 defaultDrawMeshAt(InstanceDataHeader *header, InstanceMesh *mesh,
                   uint32 ringOffset)
 {
+	// This pipeline is compiled for the float scene target; drawing it once the
+	// resolve has taken the frame back to the UNORM backbuffer is a dropped draw
+	// and a missing object, so the frame's accounting sees it.
+	hdrNoteSceneDraw();
+	NoteDefaultDraw();
 	Material *m = mesh->material;
 	if(m == nil)
 		return;
