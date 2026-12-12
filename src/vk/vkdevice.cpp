@@ -138,7 +138,7 @@ void
 defaultStateCache(void)
 {
 	memset(&stateCache, 0, sizeof(stateCache));
-	stateCache.textureAddressU = 1;	// rwTEXTUREADDRESSCLAMP
+	stateCache.textureAddressU = 1;	// Texture::WRAP, which is what D3D9 starts at
 	stateCache.textureAddressV = 1;
 	stateCache.textureFilter = 1;	// rwTEXTUREFILTERLINEAR
 	stateCache.srcBlend = BLENDSRCALPHA;

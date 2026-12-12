@@ -668,7 +668,18 @@ setConstants(uint32 *offsets)
 static uint32
 samplerStateOf(void)
 {
-	bool32 wrap = stateCache.textureAddressU != 1 || stateCache.textureAddressV != 1;
+	// librw's Texture::Addressing is WRAP = 1, MIRROR = 2, CLAMP = 3, BORDER = 4,
+	// and the engine leaves a texture at WRAP unless it says otherwise. Comparing
+	// against 1 therefore read WRAP as clamp: every tiling surface - a wall with
+	// a texture coordinate from -4 to 4, a road along its length - had its edge
+	// texels smeared across it, while anything whose coordinates happened to sit
+	// inside 0..1 looked perfect. That is the whole city looking out of focus
+	// with the cars and the HUD crisp.
+	bool32 clampU = stateCache.textureAddressU == Texture::CLAMP ||
+	                stateCache.textureAddressU == Texture::BORDER;
+	bool32 clampV = stateCache.textureAddressV == Texture::CLAMP ||
+	                stateCache.textureAddressV == Texture::BORDER;
+	bool32 wrap = !clampU || !clampV;
 	bool32 linear = stateCache.textureFilter != 0;
 	return (wrap ? 2u : 0u) | (linear ? 1u : 0u);
 }
