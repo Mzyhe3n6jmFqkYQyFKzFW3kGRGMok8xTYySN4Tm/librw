@@ -18,6 +18,7 @@
 #include "gl/rwgl3.h"
 #include "gl/rwwdgl.h"
 #include "d3d12/rwd3d12.h"
+#include "vk/rwvulkan.h"
 
 #define PLUGIN_ID 0
 
@@ -282,6 +283,7 @@ Engine::init(MemoryFunctions *memfuncs)
 	wdgl::registerPlatformPlugins();
 	gl3::registerPlatformPlugins();
 	d3d12::registerPlatformPlugins();
+	vulkan::registerPlatformPlugins();
 
 	Engine::state = Initialized;
 	return 1;
@@ -318,6 +320,8 @@ Engine::open(EngineOpenParams *p)
 	engine->device = d3d::renderdevice;
 #elif RW_D3D12
 	engine->device = d3d12::renderdevice;
+#elif RW_VULKAN
+	engine->device = vulkan::renderdevice;
 #else
 	engine->device = null::renderdevice;
 #endif

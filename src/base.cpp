@@ -35,6 +35,8 @@ int32 build = 0xFFFF;
 	int32 platform = PLATFORM_D3D9;
 #elif RW_D3D12
 	int32 platform = PLATFORM_D3D12;
+#elif RW_VULKAN
+	int32 platform = PLATFORM_VULKAN;
 #else
 	int32 platform = PLATFORM_NULL;
 #endif

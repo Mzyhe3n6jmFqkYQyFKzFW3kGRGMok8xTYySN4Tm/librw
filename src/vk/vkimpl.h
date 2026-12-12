@@ -1,0 +1,249 @@
+// Private to the Vulkan backend: the device state every file in the backend
+// needs, and the few helpers that are easier to share than to copy.
+//
+// The backend's sources are compiled on every platform the library supports,
+// so everything here is behind RW_VULKAN and vulkan.h stays out of a build
+// that has no Vulkan to talk to.
+#ifndef VKIMPL_H
+#define VKIMPL_H
+
+#ifdef RW_VULKAN
+
+#ifdef RW_VULKAN_NO_SDK
+#error "RW_VULKAN needs the Vulkan SDK: set VULKAN_SDK to its root, or pass --vulkandir=PATH, and regenerate the project files."
+#endif
+
+#include <windows.h>
+
+// The win32 surface is the one this backend presents to: the game's host owns
+// a plain HWND, and Direct3D 9 only happens to be the API that created it.
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <vulkan/vulkan.h>
+#include <vulkan/vulkan_win32.h>
+
+#include "rwvulkan.h"
+
+namespace rw {
+namespace vulkan {
+
+enum { NUM_BUFFERS = 2 };
+enum { MAX_SWAPCHAIN_IMAGES = 8 };
+enum { VERTEX_RING_SIZE = 4*1024*1024 };
+enum { CONST_RING_SIZE = 4*1024*1024 };
+enum { MAX_IM2D_VERTICES = 10000 };
+enum { MAX_IM2D_INDICES = 10000 };
+
+// The descriptor sets, one per kind of binding. A cbuffer at register(bN) in
+// the shader source lands on set 0 binding N, a texture at register(tN,
+// space1) on set 1 binding N, a sampler at register(sN, space2) on set 2
+// binding N. The spaces are what keep the three from colliding, and they are
+// the only thing about the shaders the C++ side has to remember.
+enum
+{
+	DESC_SET_PARAMS = 0,	// the frame's constants, one dynamic-offset binding
+	DESC_SET_TEXTURES = 1,	// the draw's texture
+	DESC_SET_SAMPLERS = 2,	// one immutable set per sampler state
+
+	NUM_SAMPLER_STATES = 4,	// clamp/wrap x point/linear
+	MAX_DESC_SETS_PER_FRAME = 2048,
+};
+
+// A mapped ring: host-visible memory the CPU writes and the GPU reads through
+// one buffer. The frame resets the offset, and the fence for that frame is what
+// says the GPU has finished with the previous contents.
+struct Ring
+{
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	uint8 *ptr;
+	uint64 size;
+	uint64 used;
+};
+
+struct DeviceState
+{
+	bool real;
+	bool frameOpen;		// a command buffer is recording
+	bool passOpen;		// the render pass inside it is open
+	bool recorded;		// the command buffer is closed and not yet submitted
+	bool submitted;
+	bool swapchainValid;
+
+	VkInstance instance;
+	VkDebugUtilsMessengerEXT messenger;
+	VkSurfaceKHR surface;
+	VkPhysicalDevice phys;
+	VkDevice dev;
+	uint32 queueFamily;
+	VkQueue queue;
+	uint32 apiVersion;
+
+	VkSwapchainKHR swapchain;
+	uint32 imageCount;
+	VkImage images[MAX_SWAPCHAIN_IMAGES];
+	VkImageView views[MAX_SWAPCHAIN_IMAGES];
+	VkImageLayout imageLayout[MAX_SWAPCHAIN_IMAGES];
+	VkImage depth[MAX_SWAPCHAIN_IMAGES];
+	VkDeviceMemory depthMemory[MAX_SWAPCHAIN_IMAGES];
+	VkImageView depthViews[MAX_SWAPCHAIN_IMAGES];
+	VkFormat depthFormat;
+	VkFormat colourFormat;
+	VkColorSpaceKHR colourSpace;
+	VkPresentModeKHR presentMode;
+	VkExtent2D extent;
+
+	VkRenderPass renderPass;
+	VkFramebuffer framebuffers[MAX_SWAPCHAIN_IMAGES];
+
+	VkCommandPool pool;
+	VkCommandBuffer cmd[NUM_BUFFERS];
+	VkFence inFlight[NUM_BUFFERS];
+	VkSemaphore imageAvailable[NUM_BUFFERS];
+	VkSemaphore renderFinished[MAX_SWAPCHAIN_IMAGES];
+
+	uint32 frame;		// which in-flight slot is being recorded
+	uint32 imageIndex;	// which swap chain image it is
+
+	// The clear the frame asked for before the render pass began. Vulkan
+	// clears through the pass's loadOp when the pass has not started, and
+	// through vkCmdClearAttachments when it has, so the value has to survive
+	// until either happens.
+	bool haveClearColour;
+	float clearColour[4];
+	bool clearDepth;
+
+	// Texture uploads are recorded on their own command buffer and executed
+	// with a fence instead of a wait, so a TXD streaming in does not stall a
+	// frame.
+	VkCommandPool uploadPool;
+	VkCommandBuffer uploadCmd;
+	bool uploadOpen;
+	bool uploadPending;	// submitted, and the fence has not been waited for
+	VkFence uploadFence;
+	// The staging buffers of the batch that just finished, remembered as plain
+	// handles: the batch outlives the call that recorded it.
+	VkBuffer pendingStaging[256];
+	VkDeviceMemory pendingStagingMemory[256];
+	uint32 pendingStagingCount;
+
+	// Immediate mode.
+	VkDescriptorSetLayout setLayouts[3];
+	VkPipelineLayout pipeLayout;
+	VkPipeline im2dPipe;
+	VkPipeline im2dPipeAdd;
+	VkRenderPass im2dPass;	// the pass the pipeline was built for
+	VkShaderModule im2dVS;
+	VkShaderModule im2dPS;
+	VkImage whiteImage;
+	VkDeviceMemory whiteMemory;
+	VkSampler samplers[NUM_SAMPLER_STATES];
+	VkDescriptorPool staticPool;	// the frame parameters and the four samplers
+	VkDescriptorPool framePool[2];	// one per in-flight frame: a set a recorded
+	                                // command buffer references must not be reset
+	VkDescriptorSet paramsSet;
+	VkDescriptorSet samplerSets[NUM_SAMPLER_STATES];
+
+	Ring vertexRing;
+	Ring constRing;
+
+	LARGE_INTEGER frameStart;
+};
+
+extern DeviceState vk;
+
+// The backend's log: stdout plus vulkan-device.txt next to the executable,
+// because the window owns stdout on this platform.
+void logLine(const char *fmt, ...);
+
+// The four render states the immediate-mode pipeline actually reads.
+struct StateCache
+{
+	Raster *texture;
+	int32 textureAddressU;
+	int32 textureAddressV;
+	int32 textureFilter;
+	int32 vertexAlpha;
+	int32 srcBlend;
+	int32 destBlend;
+	int32 zTest;
+	int32 zWrite;
+	int32 fogEnable;
+	RGBA fogColor;
+	int32 cullMode;
+	int32 alphaTestFunc;
+	uint32 alphaTestRef;
+	int32 stencilEnable;
+	int32 stencilFail;
+	int32 stencilZFail;
+	int32 stencilPass;
+	int32 stencilFunc;
+	uint32 stencilRef;
+	uint32 stencilMask;
+	uint32 stencilWriteMask;
+	int32 gsAlphaTest;
+	uint32 gsAlphaTestRef;
+};
+extern StateCache stateCache;
+
+void defaultStateCache(void);
+
+// Frame handling: beginFrame acquires an image and opens the command buffer;
+// present closes the pass and the buffer, submits it and presents; flushGpu
+// submits and waits but leaves the frame to be presented; discardFrame gives a
+// half-recorded frame up, which is only safe when the swap chain goes too.
+void beginFrame(void);
+void present(uint32 flags);
+void flushGpu(void);
+void discardFrame(void);
+void updateTargetSize(void);
+void onDeviceLost(int32 result);
+
+// The render pass for the swap chain image, opened on the first command that
+// touches it. Every entry below that records a draw calls ensurePassOpen.
+void ensurePassOpen(void);
+void closePass(void);
+
+// Copies the image that was rendered into tightly packed BGRA rows (top-down),
+// submitting first. This is what a camera raster lock reads.
+bool32 grabBackBuffer(uint8 *dst, int32 width, int32 height);
+
+// Image helpers shared with the raster and immediate-mode files.
+bool32 createImage(uint32 width, uint32 height, VkFormat format, uint32 levels,
+                   VkImageUsageFlags usage, VkImage *image, VkDeviceMemory *memory);
+VkImageView createView(VkImage image, VkFormat format, uint32 levels,
+                       VkImageViewType type, VkImageAspectFlags aspect);
+uint32 findMemoryType(uint32 typeBits, VkMemoryPropertyFlags props);
+void transitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout from,
+                     VkImageLayout to);
+VkFormat depthFormatFor(void);
+int32 aspectFor(VkFormat format);
+
+// Uploads texels into a level of an image through a staging buffer. Recorded on
+// the upload batch.
+bool32 uploadTexture(RasterExt *ext, int32 level, const void *data, uint32 size);
+bool32 beginUploads(void);
+void flushUploads(void);
+void waitForUploads(void);
+
+// Immediate mode.
+bool32 im2dOpen(void);
+void im2dClose(void);
+void im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
+              const uint16 *indices, int32 numIndices);
+void im2dNewFrame(void);
+
+// Im3D shares the object vertex layout and its own pipeline; it arrives with
+// the object pass.
+bool32 objOpen(void);
+void objClose(void);
+void im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
+void im3dRenderPrimitive(PrimitiveType primType);
+void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);
+void im3dEnd(void);
+
+}	// namespace vulkan
+}	// namespace rw
+
+#endif	// RW_VULKAN
+
+#endif	// VKIMPL_H

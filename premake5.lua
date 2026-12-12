@@ -43,6 +43,29 @@ newoption {
 	description = "ps2: build against freesce with its own ee-gcc 2.9, instead of the SCE SDK"
 }
 
+newoption {
+	trigger     = "vulkandir",
+	value       = "PATH",
+	description = "Root of the Vulkan SDK (default: $VULKAN_SDK, then the scoop layout under the user profile)",
+}
+
+-- Where the Vulkan SDK is. The installer sets VULKAN_SDK, but a package manager
+-- may put the same SDK under the user profile and set nothing, so the variable
+-- is the first answer and this layout is the second. Nothing here names a
+-- machine path: an SDK on another machine is found through its own variable.
+function vulkansdkdir()
+	local dir = _OPTIONS["vulkandir"]
+	if dir and #dir > 0 then return dir end
+	dir = os.getenv("VULKAN_SDK")
+	if dir and #dir > 0 then return dir end
+	local home = os.getenv("USERPROFILE") or os.getenv("HOME")
+	if home then
+		local scoop = path.join(home, "scoop/apps/vulkan/current")
+		if os.isdir(scoop) then return scoop end
+	end
+	return nil
+end
+
 workspace "librw"
 	location "build"
 	language "C++"
@@ -52,7 +75,7 @@ workspace "librw"
 		configurations { "ReleaseStatic" }
 		platforms { "win-x86-null", "win-x86-gl3", "win-x86-d3d9",
 			"win-amd64-null", "win-amd64-gl3", "win-amd64-d3d9",
-			"win-amd64-d3d12" }
+			"win-amd64-d3d12", "win-amd64-vulkan" }
 		-- The game is built with the C++26 toolset, and a solution cannot mix
 		-- toolsets, so the libraries it links have to use the same one. v143,
 		-- the default of the vs2022 generator, cannot do C++26.
@@ -91,6 +114,8 @@ workspace "librw"
 		defines { "RW_D3D9" }
 	filter { "platforms:*d3d12" }
 		defines { "RW_D3D12" }
+	filter { "platforms:*vulkan" }
+		defines { "RW_VULKAN" }
 	filter { "platforms:ps2" }
 		defines { "RW_PS2" }
 		toolset "gcc"
@@ -149,6 +174,15 @@ export FREESCE_GCC
 			includedirs { "/mingw/include/SDL2" } -- TODO: Detect this properly
 		end
 
+	-- The Vulkan SDK, for every project that links it: the headers are needed by
+	-- the backend and the import library by anything that links librw.
+	filter { "platforms:*vulkan" }
+		local vkdir = vulkansdkdir()
+		if vkdir then
+			includedirs { path.join(vkdir, "Include") }
+			libdirs { path.join(vkdir, "Lib") }
+		end
+
 	filter {}
 
 	Libdir = "lib/%{cfg.platform}/%{cfg.buildcfg}"
@@ -185,7 +219,7 @@ project "librw"
 project "dumprwtree"
 	kind "ConsoleApp"
 	targetdir (Bindir)
-	removeplatforms { "*gl3", "*d3d9", "*d3d12", "ps2" }
+	removeplatforms { "*gl3", "*d3d9", "*d3d12", "*vulkan", "ps2" }
 	files { "tools/dumprwtree/*" }
 	includedirs { "." }
 	libdirs { Libdir }
@@ -224,6 +258,18 @@ function findlibs()
 		links { "Xinput9_1_0" }
 	filter { "platforms:*d3d12" }
 		links { "d3d12", "dxgi", "d3dcompiler" }
+	filter { "platforms:*vulkan" }
+		links { "vulkan-1" }
+		local vkdir = vulkansdkdir()
+		if vkdir then
+			includedirs { path.join(vkdir, "Include") }
+			libdirs { path.join(vkdir, "Lib") }
+		else
+			-- The build fails in the source with one sentence that names the
+			-- two ways to point at an SDK, instead of failing on a missing
+			-- header path nobody can act on.
+			defines { "RW_VULKAN_NO_SDK" }
+		end
 	filter {}
 end
 
@@ -235,7 +281,7 @@ end
 
 function skeltool(dir)
 	targetdir (Bindir)
-	removeplatforms { "*d3d12" }	-- no host window for a backend without a device yet
+	removeplatforms { "*d3d12", "*vulkan" }	-- no host window for a backend without a device yet
 	files { path.join("tools", dir, "*.cpp"),
 	        path.join("tools", dir, "*.h") }
 	vpaths {
@@ -333,7 +379,7 @@ project "ska2anm"
 	libdirs { Libdir }
 	links { "librw" }
 	findlibs()
-	removeplatforms { "*gl3", "*d3d9", "*d3d12", "*ps2" }
+	removeplatforms { "*gl3", "*d3d9", "*d3d12", "*vulkan", "*ps2" }
 
 --project "ps2test"
 --	kind "ConsoleApp"

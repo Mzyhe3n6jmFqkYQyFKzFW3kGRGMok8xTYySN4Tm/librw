@@ -16,6 +16,7 @@
 //#include "d3d/rwd3d9.h"
 #include "gl/rwgl3.h"
 #include "d3d12/rwd3d12.h"
+#include "vk/rwvulkan.h"
 
 #define PLUGIN_ID 0
 

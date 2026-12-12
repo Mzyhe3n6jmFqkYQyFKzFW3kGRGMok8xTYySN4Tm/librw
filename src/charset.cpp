@@ -13,6 +13,7 @@
 #include "d3d/rwd3d.h"
 #include "gl/rwgl3.h"
 #include "d3d12/rwd3d12.h"
+#include "vk/rwvulkan.h"
 
 
 #define PLUGIN_ID 1000	// TODO: find a better ID

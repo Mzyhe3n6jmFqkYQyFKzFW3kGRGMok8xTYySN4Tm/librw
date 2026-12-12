@@ -35,6 +35,10 @@
 #define RWDEVICE d3d12
 #endif
 
+#ifdef RW_VULKAN
+#define RWDEVICE vulkan
+#endif
+
 #ifdef RW_PS2
 #define RWHALFPIXEL
 #define RWDEVICE ps2
@@ -572,6 +576,7 @@ enum Platform
 	PLATFORM_WDGL = 11,	// WarDrum OpenGL
 	PLATFORM_GL3  = 12,	// my GL3 implementation
 	PLATFORM_D3D12 = 13,	// tier 2, opt-in
+	PLATFORM_VULKAN = 14,	// tier 2, opt-in
 
 	NUM_PLATFORMS,
 
@@ -646,6 +651,7 @@ enum PluginID
 	ID_RASTERWDGL    = MAKEPLUGINID(VEND_RASTER, PLATFORM_WDGL),
 	ID_RASTERGL3     = MAKEPLUGINID(VEND_RASTER, PLATFORM_GL3),
 	ID_RASTERD3D12   = MAKEPLUGINID(VEND_RASTER, PLATFORM_D3D12),
+	ID_RASTERVULKAN  = MAKEPLUGINID(VEND_RASTER, PLATFORM_VULKAN),
 
 	// anything driver/device related (only as allocation tag)
 	ID_DRIVER        = MAKEPLUGINID(VEND_DRIVER, 0)

@@ -1,0 +1,1817 @@
+// The Vulkan device: instance, adapter, device, surface, swap chain and the
+// fence loop that presents a frame.
+//
+// The shape of a frame is the one Vulkan insists on, and it is not the Direct3D
+// 12 shape even where the two look alike. A swap chain image belongs to the
+// driver; it is acquired, rendered into through a render pass whose attachment
+// carries the layout the image must be in when the frame is presented, and
+// given back by a present that waits on a semaphore. Clearing is therefore not
+// a command but a property of the pass: the pass is opened on the first command
+// that touches the image, with the clear the camera asked for, and a second
+// clear later in the same frame goes through vkCmdClearAttachments.
+//
+// Everything the log says - adapter, API version, surface format, present mode
+// - is read back from the driver rather than assumed, because a backend that
+// presents nothing has to say why.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <assert.h>
+
+#include "../rwbase.h"
+#include "../rwplg.h"
+#include "../rwrender.h"
+#include "../rwpipeline.h"
+#include "../rwobjects.h"
+#include "../rwengine.h"
+
+#include "rwvulkan.h"
+
+#ifdef RW_VULKAN
+
+#include "vkimpl.h"
+
+namespace rw {
+namespace vulkan {
+
+DeviceState vk;
+StateCache stateCache;
+
+uint64 callCounts[CALL_COUNT];
+CallSlot callLog[CALL_LOG_MAX];
+uint32 callLogLength;
+uint32 callLogDropped;
+int32 lastDeviceRequest = -1;
+
+DeviceInfo deviceInfo;
+uint64 framesPresented;
+uint64 fenceWaits;
+uint64 validationErrors;
+uint64 validationWarnings;
+double lastFrameMs;
+uint64 drawCalls;
+uint64 drawnTriangles;
+
+static VkDebugUtilsMessengerEXT messenger;
+static FILE *logFile;
+
+// One place for the backend's log. The window owns stdout on this platform, so
+// the interesting lines also go to a file next to the executable.
+void
+logLine(const char *fmt, ...)
+{
+	char buf[1024];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	printf("vulkan: %s", buf);
+	if(logFile){
+		fprintf(logFile, "%s", buf);
+		fflush(logFile);
+	}
+}
+
+static double
+nowMs(void)
+{
+	LARGE_INTEGER f, c;
+	QueryPerformanceFrequency(&f);
+	QueryPerformanceCounter(&c);
+	return (double)c.QuadPart * 1000.0/(double)f.QuadPart;
+}
+
+void
+recordCall(CallSlot slot)
+{
+	callCounts[slot]++;
+	if(callLogLength < CALL_LOG_MAX)
+		callLog[callLogLength++] = slot;
+	else
+		callLogDropped++;
+}
+
+void
+resetCalls(void)
+{
+	memset(callCounts, 0, sizeof(callCounts));
+	callLogLength = 0;
+	callLogDropped = 0;
+	lastDeviceRequest = -1;
+}
+
+const char*
+callName(CallSlot slot)
+{
+	static const char *names[CALL_COUNT] = {
+		"device.beginUpdate",
+		"device.endUpdate",
+		"device.clearCamera",
+		"device.showRaster",
+		"device.rasterRenderFast",
+		"device.setRenderState",
+		"device.getRenderState",
+		"device.im2DRenderLine",
+		"device.im2DRenderTriangle",
+		"device.im2DRenderPrimitive",
+		"device.im2DRenderIndexedPrimitive",
+		"device.im3DTransform",
+		"device.im3DRenderPrimitive",
+		"device.im3DRenderIndexedPrimitive",
+		"device.im3DEnd",
+		"device.system",
+		"raster.create",
+		"raster.lock",
+		"raster.unlock",
+		"raster.numLevels",
+		"raster.imageFindRasterFormat",
+		"raster.fromImage",
+		"raster.toImage"
+	};
+	if(slot < 0 || slot >= CALL_COUNT)
+		return "?";
+	return names[slot];
+}
+
+void
+defaultStateCache(void)
+{
+	memset(&stateCache, 0, sizeof(stateCache));
+	stateCache.textureAddressU = 1;	// rwTEXTUREADDRESSCLAMP
+	stateCache.textureAddressV = 1;
+	stateCache.textureFilter = 1;	// rwTEXTUREFILTERLINEAR
+	stateCache.srcBlend = BLENDSRCALPHA;
+	stateCache.destBlend = BLENDINVSRCALPHA;
+	stateCache.zTest = 0;
+	stateCache.zWrite = 0;
+	stateCache.cullMode = CULLNONE;
+	stateCache.alphaTestFunc = ALPHAALWAYS;
+	stateCache.alphaTestRef = 0;
+	stateCache.fogColor = makeRGBA(0, 0, 0, 0);
+}
+
+// --- validation ----------------------------------------------------------
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL
+debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+              VkDebugUtilsMessageTypeFlagsEXT,
+              const VkDebugUtilsMessengerCallbackDataEXT *data, void *)
+{
+	if(severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT){
+		validationErrors++;
+		logLine("validation error: %s\n", data->pMessage);
+	}else if(severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT){
+		validationWarnings++;
+		logLine("validation warning: %s\n", data->pMessage);
+	}
+	return VK_FALSE;
+}
+
+static bool32
+validationRequested(void)
+{
+#ifdef _DEBUG
+	const char *e = getenv("REVC_VULKAN_DEBUG");
+	return e == nil || e[0] != '0';
+#else
+	const char *e = getenv("REVC_VULKAN_DEBUG");
+	return e && e[0] != '0' && e[0] != '\0';
+#endif
+}
+
+static bool32
+layerAvailable(const char *name)
+{
+	uint32 count = 0;
+	if(vkEnumerateInstanceLayerProperties(&count, nil) != VK_SUCCESS)
+		return 0;
+	VkLayerProperties *props = (VkLayerProperties*)malloc(sizeof(VkLayerProperties)*count);
+	if(props == nil)
+		return 0;
+	vkEnumerateInstanceLayerProperties(&count, props);
+	bool32 found = 0;
+	for(uint32 i = 0; i < count; i++)
+		if(strcmp(props[i].layerName, name) == 0)
+			found = 1;
+	free(props);
+	return found;
+}
+
+// --- memory and images ---------------------------------------------------
+
+uint32
+findMemoryType(uint32 typeBits, VkMemoryPropertyFlags props)
+{
+	VkPhysicalDeviceMemoryProperties mem;
+	vkGetPhysicalDeviceMemoryProperties(vk.phys, &mem);
+	for(uint32 i = 0; i < mem.memoryTypeCount; i++)
+		if((typeBits & (1u << i)) &&
+		   (mem.memoryTypes[i].propertyFlags & props) == props)
+			return i;
+	return 0xFFFFFFFF;
+}
+
+int32
+aspectFor(VkFormat format)
+{
+	switch(format){
+	case VK_FORMAT_D16_UNORM:
+	case VK_FORMAT_D32_SFLOAT:
+		return VK_IMAGE_ASPECT_DEPTH_BIT;
+	case VK_FORMAT_D24_UNORM_S8_UINT:
+	case VK_FORMAT_D32_SFLOAT_S8_UINT:
+		return VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
+	}
+	return VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+VkFormat
+depthFormatFor(void)
+{
+	VkFormat wanted[3] = {
+		VK_FORMAT_D32_SFLOAT,
+		VK_FORMAT_D24_UNORM_S8_UINT,
+		VK_FORMAT_D16_UNORM
+	};
+	for(int i = 0; i < 3; i++){
+		VkFormatProperties props;
+		vkGetPhysicalDeviceFormatProperties(vk.phys, wanted[i], &props);
+		if(props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
+			return wanted[i];
+	}
+	return VK_FORMAT_UNDEFINED;
+}
+
+bool32
+createImage(uint32 width, uint32 height, VkFormat format, uint32 levels,
+            VkImageUsageFlags usage, VkImage *image, VkDeviceMemory *memory)
+{
+	VkImageCreateInfo info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	info.imageType = VK_IMAGE_TYPE_2D;
+	info.format = format;
+	info.extent.width = width;
+	info.extent.height = height;
+	info.extent.depth = 1;
+	info.mipLevels = levels;
+	info.arrayLayers = 1;
+	info.samples = VK_SAMPLE_COUNT_1_BIT;
+	info.tiling = VK_IMAGE_TILING_OPTIMAL;
+	info.usage = usage;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	if(vkCreateImage(vk.dev, &info, nil, image) != VK_SUCCESS){
+		logLine("vkCreateImage %ux%u format %d failed\n", width, height, (int)format);
+		return 0;
+	}
+
+	VkMemoryRequirements req;
+	vkGetImageMemoryRequirements(vk.dev, *image, &req);
+	VkMemoryAllocateInfo alloc;
+	memset(&alloc, 0, sizeof(alloc));
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.allocationSize = req.size;
+	uint32 type = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if(type == 0xFFFFFFFF)
+		type = findMemoryType(req.memoryTypeBits, 0);
+	alloc.memoryTypeIndex = type;
+	if(vkAllocateMemory(vk.dev, &alloc, nil, memory) != VK_SUCCESS){
+		logLine("vkAllocateMemory for an image failed\n");
+		vkDestroyImage(vk.dev, *image, nil);
+		*image = VK_NULL_HANDLE;
+		return 0;
+	}
+	vkBindImageMemory(vk.dev, *image, *memory, 0);
+	return 1;
+}
+
+VkImageView
+createView(VkImage image, VkFormat format, uint32 levels,
+           VkImageViewType type, VkImageAspectFlags aspect)
+{
+	VkImageViewCreateInfo info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	info.image = image;
+	info.viewType = type;
+	info.format = format;
+	info.subresourceRange.aspectMask = aspect;
+	info.subresourceRange.baseMipLevel = 0;
+	info.subresourceRange.levelCount = levels;
+	info.subresourceRange.baseArrayLayer = 0;
+	info.subresourceRange.layerCount = 1;
+	VkImageView view = VK_NULL_HANDLE;
+	if(vkCreateImageView(vk.dev, &info, nil, &view) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	return view;
+}
+
+void
+transitionImage(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to)
+{
+	VkImageMemoryBarrier b;
+	memset(&b, 0, sizeof(b));
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.oldLayout = from;
+	b.newLayout = to;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = image;
+	b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	b.subresourceRange.baseMipLevel = 0;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.baseArrayLayer = 0;
+	b.subresourceRange.layerCount = 1;
+	b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|
+	                  VK_ACCESS_TRANSFER_WRITE_BIT|
+	                  VK_ACCESS_SHADER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|
+	                  VK_ACCESS_TRANSFER_READ_BIT|
+	                  VK_ACCESS_TRANSFER_WRITE_BIT|
+	                  VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier(cmd,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+		VK_PIPELINE_STAGE_TRANSFER_BIT|
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+		VK_PIPELINE_STAGE_TRANSFER_BIT|
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+		0, 0, nil, 0, nil, 1, &b);
+}
+
+// --- swap chain ----------------------------------------------------------
+
+static void
+destroySwapchain(void)
+{
+	if(vk.dev == nil)
+		return;
+	for(uint32 i = 0; i < vk.imageCount; i++){
+		if(vk.framebuffers[i])
+			vkDestroyFramebuffer(vk.dev, vk.framebuffers[i], nil);
+		vk.framebuffers[i] = VK_NULL_HANDLE;
+		if(vk.depthViews[i])
+			vkDestroyImageView(vk.dev, vk.depthViews[i], nil);
+		vk.depthViews[i] = VK_NULL_HANDLE;
+		if(vk.depth[i])
+			vkDestroyImage(vk.dev, vk.depth[i], nil);
+		vk.depth[i] = VK_NULL_HANDLE;
+		if(vk.depthMemory[i])
+			vkFreeMemory(vk.dev, vk.depthMemory[i], nil);
+		vk.depthMemory[i] = VK_NULL_HANDLE;
+		if(vk.views[i])
+			vkDestroyImageView(vk.dev, vk.views[i], nil);
+		vk.views[i] = VK_NULL_HANDLE;
+		vk.images[i] = VK_NULL_HANDLE;
+		vk.imageLayout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+	}
+	vk.imageCount = 0;
+	if(vk.renderPass){
+		vkDestroyRenderPass(vk.dev, vk.renderPass, nil);
+		vk.renderPass = VK_NULL_HANDLE;
+	}
+	if(vk.swapchain){
+		vkDestroySwapchainKHR(vk.dev, vk.swapchain, nil);
+		vk.swapchain = VK_NULL_HANDLE;
+	}
+	vk.swapchainValid = false;
+}
+
+static VkSurfaceFormatKHR
+pickSurfaceFormat(void)
+{
+	uint32 count = 0;
+	vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, vk.surface, &count, nil);
+	if(count == 0)
+		return VkSurfaceFormatKHR{ VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+	VkSurfaceFormatKHR *formats = (VkSurfaceFormatKHR*)malloc(sizeof(VkSurfaceFormatKHR)*count);
+	vkGetPhysicalDeviceSurfaceFormatsKHR(vk.phys, vk.surface, &count, formats);
+
+	VkSurfaceFormatKHR chosen = formats[0];
+	bool32 found = 0;
+	// The Direct3D 12 path presents B8G8R8A8_UNORM, and the frame's numbers are
+	// compared against Direct3D 9 through it: an UNORM surface keeps a clear
+	// value a clear value. The sRGB variant is the fallback, not the first
+	// choice, because it would re-encode every colour the game writes.
+	for(uint32 i = 0; i < count; i++){
+		if(formats[i].format == VK_FORMAT_B8G8R8A8_UNORM){
+			chosen = formats[i];
+			found = 1;
+			if(formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+				break;
+		}
+	}
+	if(!found)
+		for(uint32 i = 0; i < count; i++)
+			if(formats[i].format == VK_FORMAT_R8G8B8A8_UNORM){
+				chosen = formats[i];
+				found = 1;
+				break;
+			}
+	free(formats);
+	return chosen;
+}
+
+static VkPresentModeKHR
+pickPresentMode(void)
+{
+	uint32 count = 0;
+	vkGetPhysicalDeviceSurfacePresentModesKHR(vk.phys, vk.surface, &count, nil);
+	if(count == 0)
+		return VK_PRESENT_MODE_FIFO_KHR;
+	VkPresentModeKHR *modes = (VkPresentModeKHR*)malloc(sizeof(VkPresentModeKHR)*count);
+	vkGetPhysicalDeviceSurfacePresentModesKHR(vk.phys, vk.surface, &count, modes);
+	// FIFO is the one mode every implementation must support, and a game that
+	// presents a frame per tick wants the vsync it implies. MAILBOX is taken
+	// only when it is offered, because tearing is a worse first impression
+	// than a frame of latency.
+	VkPresentModeKHR chosen = VK_PRESENT_MODE_FIFO_KHR;
+	for(uint32 i = 0; i < count; i++)
+		if(modes[i] == VK_PRESENT_MODE_FIFO_KHR)
+			chosen = VK_PRESENT_MODE_FIFO_KHR;
+	free(modes);
+	return chosen;
+}
+
+static bool32
+createRenderPass(void)
+{
+	VkAttachmentDescription attachments[2];
+	memset(attachments, 0, sizeof(attachments));
+
+	attachments[0].format = vk.colourFormat;
+	attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	// The layout present expects. Doing it here is the whole reason a clear and
+	// a present cost no separate barrier.
+	attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+	attachments[1].format = vk.depthFormat;
+	attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+	VkAttachmentReference colourRef;
+	colourRef.attachment = 0;
+	colourRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	VkAttachmentReference depthRef;
+	depthRef.attachment = 1;
+	depthRef.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+	VkSubpassDescription subpass;
+	memset(&subpass, 0, sizeof(subpass));
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &colourRef;
+	subpass.pDepthStencilAttachment = &depthRef;
+
+	VkSubpassDependency deps[2];
+	memset(deps, 0, sizeof(deps));
+	deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+	deps[0].dstSubpass = 0;
+	deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+	                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+	deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
+	                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+	deps[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+	deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|
+	                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|
+	                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	deps[1].srcSubpass = 0;
+	deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+	deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	deps[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+	deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	deps[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+
+	VkRenderPassCreateInfo info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+	info.attachmentCount = 2;
+	info.pAttachments = attachments;
+	info.subpassCount = 1;
+	info.pSubpasses = &subpass;
+	info.dependencyCount = 2;
+	info.pDependencies = deps;
+
+	if(vkCreateRenderPass(vk.dev, &info, nil, &vk.renderPass) != VK_SUCCESS){
+		logLine("vkCreateRenderPass failed\n");
+		return 0;
+	}
+	return 1;
+}
+
+static bool32
+createSwapchain(void)
+{
+	VkSurfaceCapabilitiesKHR caps;
+	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, vk.surface, &caps) != VK_SUCCESS)
+		return 0;
+
+	VkSurfaceFormatKHR format = pickSurfaceFormat();
+	vk.colourFormat = format.format;
+	vk.colourSpace = format.colorSpace;
+	vk.presentMode = pickPresentMode();
+
+	VkExtent2D extent = caps.currentExtent;
+	if(extent.width == 0xFFFFFFFF || extent.height == 0xFFFFFFFF){
+		// The surface does not know: the window's own size is the extent, clamped
+		// to what the surface allows.
+		extent.width = vk.extent.width;
+		extent.height = vk.extent.height;
+		if(extent.width < caps.minImageExtent.width) extent.width = caps.minImageExtent.width;
+		if(extent.width > caps.maxImageExtent.width) extent.width = caps.maxImageExtent.width;
+		if(extent.height < caps.minImageExtent.height) extent.height = caps.minImageExtent.height;
+		if(extent.height > caps.maxImageExtent.height) extent.height = caps.maxImageExtent.height;
+	}
+	if(extent.width == 0 || extent.height == 0)
+		return 0;	// minimised: nothing to present, and not an error
+
+	uint32 wanted = caps.minImageCount + 1;
+	if(wanted > caps.maxImageCount && caps.maxImageCount > 0)
+		wanted = caps.maxImageCount;
+	if(wanted > MAX_SWAPCHAIN_IMAGES)
+		wanted = MAX_SWAPCHAIN_IMAGES;
+
+	VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+	if(!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+		alpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+
+	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	// The screenshot path reads the presented image back.
+	if(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+		usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	else
+		logLine("the surface cannot be a transfer source: screenshots are off\n");
+
+	VkSwapchainCreateInfoKHR info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+	info.surface = vk.surface;
+	info.minImageCount = wanted;
+	info.imageFormat = vk.colourFormat;
+	info.imageColorSpace = vk.colourSpace;
+	info.imageExtent = extent;
+	info.imageArrayLayers = 1;
+	info.imageUsage = usage;
+	info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	info.preTransform = caps.currentTransform;
+	info.compositeAlpha = alpha;
+	info.presentMode = vk.presentMode;
+	info.clipped = VK_TRUE;
+	info.oldSwapchain = VK_NULL_HANDLE;
+
+	VkSwapchainKHR swapchain;
+	VkResult r = vkCreateSwapchainKHR(vk.dev, &info, nil, &swapchain);
+	if(r != VK_SUCCESS){
+		logLine("vkCreateSwapchainKHR failed: %d\n", (int)r);
+		return 0;
+	}
+	vk.swapchain = swapchain;
+	vk.extent = extent;
+
+	r = vkGetSwapchainImagesKHR(vk.dev, vk.swapchain, &vk.imageCount, nil);
+	if(r != VK_SUCCESS || vk.imageCount == 0 || vk.imageCount > MAX_SWAPCHAIN_IMAGES){
+		logLine("vkGetSwapchainImagesKHR returned %u images\n", vk.imageCount);
+		return 0;
+	}
+	vkGetSwapchainImagesKHR(vk.dev, vk.swapchain, &vk.imageCount, vk.images);
+
+	for(uint32 i = 0; i < vk.imageCount; i++){
+		vk.imageLayout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+		vk.views[i] = createView(vk.images[i], vk.colourFormat, 1,
+		                         VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+		if(vk.views[i] == VK_NULL_HANDLE){
+			logLine("swap chain image %u has no view\n", i);
+			return 0;
+		}
+		VkFormat depth = depthFormatFor();
+		if(depth == VK_FORMAT_UNDEFINED)
+			return 0;
+		vk.depthFormat = depth;
+		if(!createImage(extent.width, extent.height, vk.depthFormat, 1,
+		                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+		                &vk.depth[i], &vk.depthMemory[i]))
+			return 0;
+		vk.depthViews[i] = createView(vk.depth[i], vk.depthFormat, 1,
+		                              VK_IMAGE_VIEW_TYPE_2D, aspectFor(vk.depthFormat));
+		if(vk.depthViews[i] == VK_NULL_HANDLE)
+			return 0;
+	}
+
+	if(!createRenderPass())
+		return 0;
+
+	for(uint32 i = 0; i < vk.imageCount; i++){
+		VkImageView attachments[2] = { vk.views[i], vk.depthViews[i] };
+		VkFramebufferCreateInfo fb;
+		memset(&fb, 0, sizeof(fb));
+		fb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+		fb.renderPass = vk.renderPass;
+		fb.attachmentCount = 2;
+		fb.pAttachments = attachments;
+		fb.width = extent.width;
+		fb.height = extent.height;
+		fb.layers = 1;
+		if(vkCreateFramebuffer(vk.dev, &fb, nil, &vk.framebuffers[i]) != VK_SUCCESS){
+			logLine("vkCreateFramebuffer %u failed\n", i);
+			return 0;
+		}
+	}
+
+	// The per-image semaphores are tied to the images, not to the in-flight
+	// slots, and the count can change when the swap chain is recreated.
+	for(uint32 i = 0; i < vk.imageCount; i++)
+		if(vk.renderFinished[i] == VK_NULL_HANDLE){
+			VkSemaphoreCreateInfo si;
+			memset(&si, 0, sizeof(si));
+			si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+			vkCreateSemaphore(vk.dev, &si, nil, &vk.renderFinished[i]);
+		}
+
+	deviceInfo.surfaceFormat = vk.colourFormat;
+	deviceInfo.surfaceColourSpace = vk.colourSpace;
+	deviceInfo.presentMode = vk.presentMode;
+	deviceInfo.imageCount = vk.imageCount;
+	deviceInfo.width = (int32)extent.width;
+	deviceInfo.height = (int32)extent.height;
+
+	logLine("swap chain %ux%u, %u images, format %d colour space %d present %d\n",
+	        extent.width, extent.height, vk.imageCount,
+	        (int)vk.colourFormat, (int)vk.colourSpace, (int)vk.presentMode);
+	vk.swapchainValid = true;
+	return 1;
+}
+
+void
+updateTargetSize(void)
+{
+	if(!vk.real || !vk.swapchainValid)
+		return;
+
+	// What the camera renders into is the truth about the size the frame wants;
+	// the window's client area is the fallback before a camera exists.
+	int32 w = vk.extent.width, h = vk.extent.height;
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(cam && cam->frameBuffer && cam->frameBuffer->width > 0 &&
+	   cam->frameBuffer->height > 0 && cam->frameBuffer->type == Raster::CAMERA){
+		w = cam->frameBuffer->width;
+		h = cam->frameBuffer->height;
+	}else{
+		HWND hwnd = (HWND)deviceInfo.window;
+		RECT r;
+		if(hwnd && GetClientRect(hwnd, &r)){
+			if(r.right - r.left > 0 && r.bottom - r.top > 0){
+				w = r.right - r.left;
+				h = r.bottom - r.top;
+			}
+		}
+	}
+	if(w <= 0 || h <= 0)
+		return;
+
+	VkSurfaceCapabilitiesKHR caps;
+	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, vk.surface, &caps) != VK_SUCCESS)
+		return;
+
+	int32 haveW = (int32)vk.extent.width;
+	int32 haveH = (int32)vk.extent.height;
+	if(caps.currentExtent.width != 0xFFFFFFFF){
+		haveW = (int32)caps.currentExtent.width;
+		haveH = (int32)caps.currentExtent.height;
+	}
+	if(w == haveW && h == haveH && vk.swapchainValid)
+		return;
+
+	logLine("resize %dx%d -> %dx%d\n", (int32)vk.extent.width, (int32)vk.extent.height, w, h);
+
+	// The images the GPU is still reading have to finish before they go, and a
+	// frame that is half recorded belongs to the swap chain being destroyed.
+	if(vk.frameOpen || vk.recorded)
+		discardFrame();
+	vkDeviceWaitIdle(vk.dev);
+	destroySwapchain();
+	vk.extent.width = (uint32)w;
+	vk.extent.height = (uint32)h;
+	if(!createSwapchain()){
+		logLine("the swap chain could not be recreated at %dx%d\n", w, h);
+		deviceInfo.real = 0;
+		vk.real = false;
+	}
+}
+
+void
+onDeviceLost(int32 result)
+{
+	logLine("device lost: %d at frame %llu size %dx%d\n", result,
+	        (unsigned long long)framesPresented, (int32)vk.extent.width,
+	        (int32)vk.extent.height);
+	fflush(logFile);
+	deviceInfo.real = 0;
+	vk.real = false;
+	vk.swapchainValid = false;
+}
+
+// --- frame loop ----------------------------------------------------------
+
+static void
+beginFrameFor(void)
+{
+	if(!vk.real || !vk.swapchainValid)
+		return;
+	if(vk.frameOpen)
+		return;
+
+	flushUploads();
+	updateTargetSize();
+	if(!vk.swapchainValid)
+		return;
+
+	VkFence fence = vk.inFlight[vk.frame];
+	if(vkWaitForFences(vk.dev, 1, &fence, VK_TRUE, 8000ull*1000*1000) != VK_SUCCESS){
+		onDeviceLost(VK_TIMEOUT);
+		return;
+	}
+	fenceWaits++;
+	vkResetFences(vk.dev, 1, &fence);
+
+	uint32 index = 0;
+	VkResult r = vkAcquireNextImageKHR(vk.dev, vk.swapchain, 8000ull*1000*1000,
+	                                   vk.imageAvailable[vk.frame], VK_NULL_HANDLE, &index);
+	if(r == VK_ERROR_OUT_OF_DATE_KHR){
+		// A resize or a display change happened between frames. The semaphore
+		// may or may not have been signalled, so the next acquire gets a fresh
+		// one after the recreation below.
+		logLine("acquire: out of date, recreating the swap chain\n");
+		vkDeviceWaitIdle(vk.dev);
+		destroySwapchain();
+		if(!createSwapchain()){
+			onDeviceLost((int32)r);
+			return;
+		}
+		r = vkAcquireNextImageKHR(vk.dev, vk.swapchain, 8000ull*1000*1000,
+		                          vk.imageAvailable[vk.frame], VK_NULL_HANDLE, &index);
+	}
+	if(r == VK_TIMEOUT){
+		logLine("acquire timed out: no image came back in 8s\n");
+		onDeviceLost((int32)r);
+		return;
+	}
+	if(r == VK_SUBOPTIMAL_KHR){
+		// Presenting still works; the size is stale and the next frame fixes it.
+		vk.swapchainValid = true;
+	}else if(r != VK_SUCCESS){
+		onDeviceLost((int32)r);
+		return;
+	}
+
+	vk.imageIndex = index < MAX_SWAPCHAIN_IMAGES ? index : 0;
+
+	VkCommandBuffer cmd = vk.cmd[vk.frame];
+	vkResetCommandBuffer(cmd, 0);
+	VkCommandBufferBeginInfo begin;
+	memset(&begin, 0, sizeof(begin));
+	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if(vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS){
+		onDeviceLost(-1);
+		return;
+	}
+
+	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	vk.haveClearColour = false;
+	vk.clearDepth = false;
+	vk.passOpen = false;
+	vk.frameOpen = true;
+	vk.recorded = false;
+	vk.submitted = false;
+
+	im2dNewFrame();
+}
+
+void
+beginFrame(void)
+{
+	if(!vk.real)
+		return;
+	beginFrameFor();
+	LARGE_INTEGER c;
+	QueryPerformanceCounter(&c);
+	vk.frameStart = c;
+}
+
+void
+ensurePassOpen(void)
+{
+	if(!vk.frameOpen || vk.passOpen)
+		return;
+
+	VkClearValue clears[2];
+	memset(clears, 0, sizeof(clears));
+	if(vk.haveClearColour){
+		clears[0].color.float32[0] = vk.clearColour[0];
+		clears[0].color.float32[1] = vk.clearColour[1];
+		clears[0].color.float32[2] = vk.clearColour[2];
+		clears[0].color.float32[3] = vk.clearColour[3];
+	}
+	clears[1].depthStencil.depth = 1.0f;
+	clears[1].depthStencil.stencil = 0;
+
+	VkRenderPassBeginInfo info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	info.renderPass = vk.renderPass;
+	info.framebuffer = vk.framebuffers[vk.imageIndex];
+	info.renderArea.offset.x = 0;
+	info.renderArea.offset.y = 0;
+	info.renderArea.extent = vk.extent;
+	info.clearValueCount = 2;
+	info.pClearValues = clears;
+	vkCmdBeginRenderPass(vk.cmd[vk.frame], &info, VK_SUBPASS_CONTENTS_INLINE);
+
+	VkViewport vp;
+	vp.x = 0.0f;
+	vp.y = 0.0f;
+	vp.width = (float)vk.extent.width;
+	vp.height = (float)vk.extent.height;
+	vp.minDepth = 0.0f;
+	vp.maxDepth = 1.0f;
+	vkCmdSetViewport(vk.cmd[vk.frame], 0, 1, &vp);
+	VkRect2D sc;
+	sc.offset.x = 0;
+	sc.offset.y = 0;
+	sc.extent = vk.extent;
+	vkCmdSetScissor(vk.cmd[vk.frame], 0, 1, &sc);
+
+	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	vk.passOpen = true;
+	vk.haveClearColour = false;
+	vk.clearDepth = false;
+}
+
+void
+closePass(void)
+{
+	if(!vk.frameOpen || !vk.passOpen)
+		return;
+	vkCmdEndRenderPass(vk.cmd[vk.frame]);
+	vk.passOpen = false;
+	// The pass's final layout is what present expects, so that is where the
+	// image is now - and it is what a copy out of it has to start from.
+	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+}
+
+static void
+submitFrame(void)
+{
+	if(!vk.recorded || vk.submitted)
+		return;
+
+	// Texture uploads recorded since the last frame go first, on the same
+	// queue: the batch carries the barriers that put a newly loaded texture
+	// into the layout the frame's draws expect, and queue order is what makes
+	// "first" true. This is the same ordering the Direct3D 12 backend gets by
+	// executing its upload list before the frame's list.
+	flushUploads();
+
+	VkSemaphore wait = vk.imageAvailable[vk.frame];
+	VkSemaphore signal = vk.renderFinished[vk.imageIndex];
+	VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+	VkSubmitInfo submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submit.waitSemaphoreCount = 1;
+	submit.pWaitSemaphores = &wait;
+	submit.pWaitDstStageMask = &stage;
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers = &vk.cmd[vk.frame];
+	submit.signalSemaphoreCount = 1;
+	submit.pSignalSemaphores = &signal;
+
+	VkResult r = vkQueueSubmit(vk.queue, 1, &submit, vk.inFlight[vk.frame]);
+	if(r != VK_SUCCESS){
+		onDeviceLost((int32)r);
+		return;
+	}
+	vk.submitted = true;
+}
+
+void
+present(uint32 flags)
+{
+	if(!vk.real)
+		return;
+	(void)flags;
+
+	closePass();
+	if(vk.frameOpen && !vk.recorded){
+		if(vkEndCommandBuffer(vk.cmd[vk.frame]) != VK_SUCCESS){
+			vk.frameOpen = false;
+			return;
+		}
+		vk.recorded = true;
+	}
+
+	submitFrame();
+	if(!vk.submitted){
+		vk.frameOpen = false;
+		vk.recorded = false;
+		vk.frame = (vk.frame + 1) % NUM_BUFFERS;
+		return;
+	}
+
+	VkPresentInfoKHR info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+	info.waitSemaphoreCount = 1;
+	info.pWaitSemaphores = &vk.renderFinished[vk.imageIndex];
+	info.swapchainCount = 1;
+	info.pSwapchains = &vk.swapchain;
+	info.pImageIndices = &vk.imageIndex;
+
+	VkResult r = vkQueuePresentKHR(vk.queue, &info);
+	framesPresented++;
+	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	if(r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR){
+		// The next frame's acquire recreates it; the frame that just presented
+		// is on screen, which is all that one can be asked of it.
+		vk.swapchainValid = false;
+	}else if(r != VK_SUCCESS){
+		onDeviceLost((int32)r);
+	}
+
+	if(vk.frameStart.QuadPart){
+		LARGE_INTEGER c, f;
+		QueryPerformanceCounter(&c);
+		QueryPerformanceFrequency(&f);
+		lastFrameMs = (double)(c.QuadPart - vk.frameStart.QuadPart)*1000.0/(double)f.QuadPart;
+	}
+
+	// Once a second, the numbers a frame carries: how many presented, how long
+	// the CPU spent in them, what was drawn, and whether validation has said
+	// anything since the start. A backend that renders the wrong thing silently
+	// is worse than one that says what it did.
+	if(framesPresented % 60 == 1){
+		logLine("frame %llu: %.2f ms, %llu draws, %llu triangles, %llu fence waits, validation %llu errors %llu warnings\n",
+		        (unsigned long long)framesPresented, lastFrameMs,
+		        (unsigned long long)drawCalls, (unsigned long long)drawnTriangles,
+		        (unsigned long long)fenceWaits,
+		        (unsigned long long)validationErrors,
+		        (unsigned long long)validationWarnings);
+	}
+
+	vk.frameOpen = false;
+	vk.recorded = false;
+	vk.submitted = false;
+	vk.passOpen = false;
+	vk.frame = (vk.frame + 1) % NUM_BUFFERS;
+}
+
+void
+flushGpu(void)
+{
+	if(!vk.real)
+		return;
+	flushUploads();
+	closePass();
+	if(vk.frameOpen && !vk.recorded){
+		vkEndCommandBuffer(vk.cmd[vk.frame]);
+		vk.recorded = true;
+	}
+	submitFrame();
+	if(vk.dev)
+		vkDeviceWaitIdle(vk.dev);
+	// The frame stays "submitted, not presented": a screenshot reads the image
+	// between the two, and present is still the step that gives it back to the
+	// swap chain. Abandoning it is discardFrame's job.
+}
+
+void
+discardFrame(void)
+{
+	flushGpu();
+	if(vk.frameOpen || vk.recorded){
+		vk.frameOpen = false;
+		vk.recorded = false;
+		vk.submitted = false;
+		vk.passOpen = false;
+		vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_UNDEFINED;
+		vk.frame = (vk.frame + 1) % NUM_BUFFERS;
+	}
+}
+
+bool32
+grabBackBuffer(uint8 *dst, int32 width, int32 height)
+{
+	if(!vk.real || !vk.swapchainValid || dst == nil || width <= 0 || height <= 0)
+		return 0;
+	if(vk.imageIndex >= vk.imageCount)
+		return 0;
+
+	// The frame that was just drawn is still a recorded command buffer: submit
+	// it and wait, so the image holds the pixels that are about to be copied.
+	// It is presented afterwards, by the showRaster that always follows a
+	// screenshot; the image stays the caller's until then.
+	flushGpu();
+
+	uint64 bytes = (uint64)width*height*4;
+	VkBuffer staging;
+	VkDeviceMemory stagingMemory;
+	VkBufferCreateInfo buf;
+	memset(&buf, 0, sizeof(buf));
+	buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buf.size = bytes;
+	buf.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	buf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if(vkCreateBuffer(vk.dev, &buf, nil, &staging) != VK_SUCCESS)
+		return 0;
+	VkMemoryRequirements req;
+	vkGetBufferMemoryRequirements(vk.dev, staging, &req);
+	VkMemoryAllocateInfo alloc;
+	memset(&alloc, 0, sizeof(alloc));
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.allocationSize = req.size;
+	uint32 type = findMemoryType(req.memoryTypeBits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	alloc.memoryTypeIndex = type;
+	if(type == 0xFFFFFFFF || vkAllocateMemory(vk.dev, &alloc, nil, &stagingMemory) != VK_SUCCESS){
+		vkDestroyBuffer(vk.dev, staging, nil);
+		return 0;
+	}
+	vkBindBufferMemory(vk.dev, staging, stagingMemory, 0);
+
+	// A command buffer of its own: the frame's has been submitted and belongs
+	// to the GPU.
+	VkCommandBuffer cmd;
+	VkCommandBufferAllocateInfo cba;
+	memset(&cba, 0, sizeof(cba));
+	cba.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cba.commandPool = vk.uploadPool;
+	cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cba.commandBufferCount = 1;
+	bool32 ok = 0;
+	if(vkAllocateCommandBuffers(vk.dev, &cba, &cmd) == VK_SUCCESS){
+		VkCommandBufferBeginInfo begin;
+		memset(&begin, 0, sizeof(begin));
+		begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		vkBeginCommandBuffer(cmd, &begin);
+
+		VkImage image = vk.images[vk.imageIndex];
+		VkImageLayout from = vk.imageLayout[vk.imageIndex];
+		if(from == VK_IMAGE_LAYOUT_UNDEFINED)
+			from = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		transitionImage(cmd, image, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		VkBufferImageCopy copy;
+		memset(&copy, 0, sizeof(copy));
+		copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		copy.imageSubresource.layerCount = 1;
+		copy.imageExtent.width = (uint32)width;
+		copy.imageExtent.height = (uint32)height;
+		copy.imageExtent.depth = 1;
+		vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		                       staging, 1, &copy);
+		transitionImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+		vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		vkEndCommandBuffer(cmd);
+
+		VkSubmitInfo submit;
+		memset(&submit, 0, sizeof(submit));
+		submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+		submit.commandBufferCount = 1;
+		submit.pCommandBuffers = &cmd;
+		if(vkQueueSubmit(vk.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS){
+			vkQueueWaitIdle(vk.queue);
+			void *mapped = nil;
+			if(vkMapMemory(vk.dev, stagingMemory, 0, bytes, 0, &mapped) == VK_SUCCESS){
+				// The swap chain image is top-down, like the Direct3D 9
+				// surface the engine's screenshots were written against, so
+				// the rows go out in the order they arrive.
+				memcpy(dst, mapped, (size_t)bytes);
+				vkUnmapMemory(vk.dev, stagingMemory);
+				ok = 1;
+			}
+		}
+		vkFreeCommandBuffers(vk.dev, vk.uploadPool, 1, &cmd);
+	}
+	vkDestroyBuffer(vk.dev, staging, nil);
+	vkFreeMemory(vk.dev, stagingMemory, nil);
+	return ok;
+}
+
+// --- device entries ------------------------------------------------------
+
+static void
+beginUpdate(Camera *cam)
+{
+	recordCall(CALL_DEVICE_BEGINUPDATE);
+	beginFrame();
+	if(!vk.real || cam == nil || cam->getFrame() == nil)
+		return;
+
+	// The view and projection matrices, derived exactly as the Direct3D 9 and
+	// Direct3D 12 backends derive them: the engine's world is right handed and
+	// the device view space left handed, so X is flipped. Keeping them
+	// identical is what makes the same geometry land in the same place, and
+	// what makes a Vulkan frame comparable with a Direct3D 9 one at all.
+	float view[16], proj[16];
+	Matrix inv;
+	Matrix::invert(&inv, cam->getFrame()->getLTM());
+	view[0]  = -inv.right.x;
+	view[1]  =  inv.right.y;
+	view[2]  =  inv.right.z;
+	view[3]  =  0.0f;
+	view[4]  = -inv.up.x;
+	view[5]  =  inv.up.y;
+	view[6]  =  inv.up.z;
+	view[7]  =  0.0f;
+	view[8]  = -inv.at.x;
+	view[9]  =  inv.at.y;
+	view[10] =  inv.at.z;
+	view[11] =  0.0f;
+	view[12] = -inv.pos.x;
+	view[13] =  inv.pos.y;
+	view[14] =  inv.pos.z;
+	view[15] =  1.0f;
+	memcpy(&cam->devView, view, sizeof(RawMatrix));
+
+	float32 invwx = 1.0f/cam->viewWindow.x;
+	float32 invwy = 1.0f/cam->viewWindow.y;
+	float32 invz = 1.0f/(cam->farPlane-cam->nearPlane);
+
+	memset(proj, 0, sizeof(proj));
+	proj[0] = invwx;
+	proj[5] = invwy;
+	proj[8] = cam->viewOffset.x*invwx;
+	proj[9] = cam->viewOffset.y*invwy;
+	proj[12] = -proj[8];
+	proj[13] = -proj[9];
+	if(cam->projection == Camera::PERSPECTIVE){
+		proj[10] = cam->farPlane*invz;
+		proj[11] = 1.0f;
+		proj[15] = 0.0f;
+	}else{
+		proj[10] = invz;
+		proj[11] = 0.0f;
+		proj[15] = 1.0f;
+	}
+	proj[14] = -cam->nearPlane*proj[10];
+	memcpy(&cam->devProj, proj, sizeof(RawMatrix));
+}
+
+static void
+endUpdate(Camera *)
+{
+	recordCall(CALL_DEVICE_ENDUPDATE);
+	// The last chance to record before the frame is submitted; present does the
+	// rest. Nothing is thrown away here that present does not also close.
+}
+
+static void
+clearCamera(Camera *cam, RGBA *col, uint32 mode)
+{
+	recordCall(CALL_DEVICE_CLEARCAMERA);
+	if(!vk.real)
+		return;
+
+	beginFrame();
+	if(!vk.frameOpen)
+		return;
+
+	float c[4];
+	if(col){
+		c[0] = col->red/255.0f;
+		c[1] = col->green/255.0f;
+		c[2] = col->blue/255.0f;
+		c[3] = col->alpha/255.0f;
+	}else{
+		c[0] = c[1] = c[2] = 0.0f;
+		c[3] = 1.0f;
+	}
+
+	// A camera that renders into its own texture gets its own pass; until the
+	// shaded pass lands, the window target is the only one with a framebuffer,
+	// so a camera texture clear falls back to it rather than drawing nothing.
+	if(!vk.passOpen){
+		if(mode & Camera::CLEARIMAGE){
+			memcpy(vk.clearColour, c, sizeof(c));
+			vk.haveClearColour = true;
+		}
+		if(mode & (Camera::CLEARZ|Camera::CLEARSTENCIL))
+			vk.clearDepth = true;
+		// The pass is opened lazily, so that a frame which only clears and a
+		// frame which clears and draws record the same pass.
+		if(vk.haveClearColour || vk.clearDepth)
+			return;
+		return;
+	}
+
+	// The pass is already open: a second clear is an explicit attachment clear.
+	VkClearAttachment attachments[2];
+	uint32 count = 0;
+	if(mode & Camera::CLEARIMAGE){
+		attachments[count].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		attachments[count].colorAttachment = 0;
+		attachments[count].clearValue.color.float32[0] = c[0];
+		attachments[count].clearValue.color.float32[1] = c[1];
+		attachments[count].clearValue.color.float32[2] = c[2];
+		attachments[count].clearValue.color.float32[3] = c[3];
+		count++;
+	}
+	if(mode & (Camera::CLEARZ|Camera::CLEARSTENCIL)){
+		attachments[count].aspectMask = aspectFor(vk.depthFormat);
+		attachments[count].colorAttachment = 0;
+		attachments[count].clearValue.depthStencil.depth = 1.0f;
+		attachments[count].clearValue.depthStencil.stencil = 0;
+		count++;
+	}
+	if(count == 0)
+		return;
+	VkClearRect rect;
+	rect.rect.offset.x = 0;
+	rect.rect.offset.y = 0;
+	rect.rect.extent = vk.extent;
+	rect.baseArrayLayer = 0;
+	rect.layerCount = 1;
+	vkCmdClearAttachments(vk.cmd[vk.frame], count, attachments, 1, &rect);
+}
+
+static void
+showRaster(Raster *, uint32 flags)
+{
+	recordCall(CALL_DEVICE_SHOWRASTER);
+	present(flags);
+}
+
+static bool32
+rasterRenderFast(Raster *, int32, int32)
+{
+	recordCall(CALL_DEVICE_RASTERRENDERFAST);
+	// Blitting a raster to the screen is the one place a second pipeline would
+	// be needed; nothing in the phase 1 path asks for it.
+	return 0;
+}
+
+static void
+setRenderState(int32 state, void *value)
+{
+	recordCall(CALL_DEVICE_SETRENDERSTATE);
+	uint32 v = (uint32)(uintptr_t)value;
+	switch(state){
+	case TEXTURERASTER: stateCache.texture = (Raster*)value; break;
+	case TEXTUREADDRESS: stateCache.textureAddressU = stateCache.textureAddressV = v; break;
+	case TEXTUREADDRESSU: stateCache.textureAddressU = v; break;
+	case TEXTUREADDRESSV: stateCache.textureAddressV = v; break;
+	case TEXTUREFILTER: stateCache.textureFilter = v; break;
+	case VERTEXALPHA: stateCache.vertexAlpha = v; break;
+	case SRCBLEND: stateCache.srcBlend = v; break;
+	case DESTBLEND: stateCache.destBlend = v; break;
+	case ZTESTENABLE: stateCache.zTest = v; break;
+	case ZWRITEENABLE: stateCache.zWrite = v; break;
+	case FOGENABLE: stateCache.fogEnable = v; break;
+	case FOGCOLOR:
+		// The fog colour arrives packed the way RWRGBALONG packs it, not as a
+		// pointer; the engine hands out the same packing when it is read back.
+		stateCache.fogColor.red = v & 0xFF;
+		stateCache.fogColor.green = (v >> 8) & 0xFF;
+		stateCache.fogColor.blue = (v >> 16) & 0xFF;
+		stateCache.fogColor.alpha = (v >> 24) & 0xFF;
+		break;
+	case CULLMODE: stateCache.cullMode = v; break;
+	case ALPHATESTFUNC: stateCache.alphaTestFunc = v; break;
+	case ALPHATESTREF: stateCache.alphaTestRef = (uint32)(uintptr_t)value; break;
+	case STENCILENABLE: stateCache.stencilEnable = v; break;
+	case STENCILFAIL: stateCache.stencilFail = v; break;
+	case STENCILZFAIL: stateCache.stencilZFail = v; break;
+	case STENCILPASS: stateCache.stencilPass = v; break;
+	case STENCILFUNCTION: stateCache.stencilFunc = v; break;
+	case STENCILFUNCTIONREF: stateCache.stencilRef = v; break;
+	case STENCILFUNCTIONMASK: stateCache.stencilMask = v; break;
+	case STENCILFUNCTIONWRITEMASK: stateCache.stencilWriteMask = v; break;
+	case GSALPHATEST: stateCache.gsAlphaTest = v; break;
+	case GSALPHATESTREF: stateCache.gsAlphaTestRef = v; break;
+	}
+}
+
+static void*
+getRenderState(int32 state)
+{
+	recordCall(CALL_DEVICE_GETRENDERSTATE);
+	switch(state){
+	case TEXTURERASTER: return stateCache.texture;
+	case TEXTUREADDRESS: return (void*)(uintptr_t)stateCache.textureAddressU;
+	case TEXTUREADDRESSU: return (void*)(uintptr_t)stateCache.textureAddressU;
+	case TEXTUREADDRESSV: return (void*)(uintptr_t)stateCache.textureAddressV;
+	case TEXTUREFILTER: return (void*)(uintptr_t)stateCache.textureFilter;
+	case VERTEXALPHA: return (void*)(uintptr_t)stateCache.vertexAlpha;
+	case SRCBLEND: return (void*)(uintptr_t)stateCache.srcBlend;
+	case DESTBLEND: return (void*)(uintptr_t)stateCache.destBlend;
+	case ZTESTENABLE: return (void*)(uintptr_t)stateCache.zTest;
+	case ZWRITEENABLE: return (void*)(uintptr_t)stateCache.zWrite;
+	case FOGENABLE: return (void*)(uintptr_t)stateCache.fogEnable;
+	case FOGCOLOR: return (void*)(uintptr_t)(stateCache.fogColor.red |
+	                                        stateCache.fogColor.green << 8 |
+	                                        stateCache.fogColor.blue << 16 |
+	                                        stateCache.fogColor.alpha << 24);
+	case CULLMODE: return (void*)(uintptr_t)stateCache.cullMode;
+	case ALPHATESTFUNC: return (void*)(uintptr_t)stateCache.alphaTestFunc;
+	case ALPHATESTREF: return (void*)(uintptr_t)stateCache.alphaTestRef;
+	case STENCILENABLE: return (void*)(uintptr_t)stateCache.stencilEnable;
+	case STENCILFAIL: return (void*)(uintptr_t)stateCache.stencilFail;
+	case STENCILZFAIL: return (void*)(uintptr_t)stateCache.stencilZFail;
+	case STENCILPASS: return (void*)(uintptr_t)stateCache.stencilPass;
+	case STENCILFUNCTION: return (void*)(uintptr_t)stateCache.stencilFunc;
+	case STENCILFUNCTIONREF: return (void*)(uintptr_t)stateCache.stencilRef;
+	case STENCILFUNCTIONMASK: return (void*)(uintptr_t)stateCache.stencilMask;
+	case STENCILFUNCTIONWRITEMASK: return (void*)(uintptr_t)stateCache.stencilWriteMask;
+	case GSALPHATEST: return (void*)(uintptr_t)stateCache.gsAlphaTest;
+	case GSALPHATESTREF: return (void*)(uintptr_t)stateCache.gsAlphaTestRef;
+	}
+	return nil;
+}
+
+static void
+im2DRenderLine(void *vertices, int32 numVertices, int32 vert1, int32 vert2)
+{
+	recordCall(CALL_DEVICE_IM2DLINE);
+	(void)numVertices;
+	Im2DVertex *verts = (Im2DVertex*)vertices;
+	Im2DVertex tmp[2];
+	tmp[0] = verts[vert1];
+	tmp[1] = verts[vert2];
+	im2dDraw(PRIMTYPELINELIST, tmp, 2, nil, 0);
+}
+
+static void
+im2DRenderTriangle(void *vertices, int32 numVertices, int32 vert1, int32 vert2, int32 vert3)
+{
+	recordCall(CALL_DEVICE_IM2DTRIANGLE);
+	(void)numVertices;
+	Im2DVertex *verts = (Im2DVertex*)vertices;
+	Im2DVertex tmp[3];
+	tmp[0] = verts[vert1];
+	tmp[1] = verts[vert2];
+	tmp[2] = verts[vert3];
+	im2dDraw(PRIMTYPETRILIST, tmp, 3, nil, 0);
+}
+
+static void
+im2DRenderPrimitive(PrimitiveType primType, void *vertices, int32 numVertices)
+{
+	recordCall(CALL_DEVICE_IM2DPRIMITIVE);
+	im2dDraw(primType, vertices, numVertices, nil, 0);
+}
+
+static void
+im2DRenderIndexedPrimitive(PrimitiveType primType, void *vertices, int32 numVertices,
+                           void *indices, int32 numIndices)
+{
+	recordCall(CALL_DEVICE_IM2DINDEXEDPRIMITIVE);
+	im2dDraw(primType, vertices, numVertices, (const uint16*)indices, numIndices);
+}
+
+static void
+im3DTransformEntry(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
+{
+	recordCall(CALL_DEVICE_IM3DTRANSFORM);
+	im3dTransform(vertices, numVertices, world, flags);
+}
+
+static void
+im3DRenderPrimitiveEntry(PrimitiveType primType)
+{
+	recordCall(CALL_DEVICE_IM3DPRIMITIVE);
+	im3dRenderPrimitive(primType);
+}
+
+static void
+im3DRenderIndexedPrimitiveEntry(PrimitiveType primType, void *indices, int32 numIndices)
+{
+	recordCall(CALL_DEVICE_IM3DINDEXEDPRIMITIVE);
+	im3dRenderIndexedPrimitive(primType, indices, numIndices);
+}
+
+static void
+im3DEndEntry(void)
+{
+	recordCall(CALL_DEVICE_IM3DEND);
+	im3dEnd();
+}
+
+// --- lifetime ------------------------------------------------------------
+
+static void
+releaseAll(void)
+{
+	if(vk.real){
+		waitForUploads();
+		discardFrame();
+		im2dClose();
+		objClose();
+		logLine("closed after %llu frames, %llu fence waits, validation %llu errors %llu warnings, last frame %.2f ms\n",
+		        (unsigned long long)framesPresented,
+		        (unsigned long long)fenceWaits,
+		        (unsigned long long)validationErrors,
+		        (unsigned long long)validationWarnings,
+		        lastFrameMs);
+	}
+
+	if(vk.dev){
+		vkDeviceWaitIdle(vk.dev);
+		destroySwapchain();
+		for(uint32 i = 0; i < NUM_BUFFERS; i++){
+			if(vk.inFlight[i]){ vkDestroyFence(vk.dev, vk.inFlight[i], nil); vk.inFlight[i] = VK_NULL_HANDLE; }
+			if(vk.imageAvailable[i]){ vkDestroySemaphore(vk.dev, vk.imageAvailable[i], nil); vk.imageAvailable[i] = VK_NULL_HANDLE; }
+		}
+		for(uint32 i = 0; i < MAX_SWAPCHAIN_IMAGES; i++)
+			if(vk.renderFinished[i]){ vkDestroySemaphore(vk.dev, vk.renderFinished[i], nil); vk.renderFinished[i] = VK_NULL_HANDLE; }
+		if(vk.uploadPool){ vkDestroyCommandPool(vk.dev, vk.uploadPool, nil); vk.uploadPool = VK_NULL_HANDLE; }
+		if(vk.pool){ vkDestroyCommandPool(vk.dev, vk.pool, nil); vk.pool = VK_NULL_HANDLE; }
+		if(vk.uploadFence){ vkDestroyFence(vk.dev, vk.uploadFence, nil); vk.uploadFence = VK_NULL_HANDLE; }
+		vk.uploadCmd = VK_NULL_HANDLE;
+		vk.uploadOpen = false;
+		vk.pendingStagingCount = 0;
+	}
+	if(vk.surface && vk.instance)
+		vkDestroySurfaceKHR(vk.instance, vk.surface, nil);
+	vk.surface = VK_NULL_HANDLE;
+	if(vk.dev){
+		vkDestroyDevice(vk.dev, nil);
+		vk.dev = VK_NULL_HANDLE;
+	}
+	if(messenger && vk.instance){
+		// The loader's entry point, not the instance's: the debug messenger is
+		// an extension of the instance it was created for.
+		PFN_vkDestroyDebugUtilsMessengerEXT destroy =
+			(PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(vk.instance,
+				"vkDestroyDebugUtilsMessengerEXT");
+		if(destroy)
+			destroy(vk.instance, messenger, nil);
+		messenger = VK_NULL_HANDLE;
+	}
+	if(vk.instance){
+		vkDestroyInstance(vk.instance, nil);
+		vk.instance = VK_NULL_HANDLE;
+	}
+	vk.real = false;
+	vk.frameOpen = false;
+	vk.swapchainValid = false;
+	deviceInfo.real = 0;
+}
+
+static bool32
+openDevice(void *window, int32 width, int32 height)
+{
+	if(logFile == nil)
+		logFile = fopen("vulkan-device.txt", "w");
+	logLine("window %p size %dx%d\n", window, width, height);
+
+	// --- instance
+	VkApplicationInfo app;	memset(&app, 0, sizeof(app));
+	app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+	app.pApplicationName = "reVC";
+	app.applicationVersion = 1;
+	app.pEngineName = "librw";
+	app.engineVersion = 1;
+	// 1.0 is the contract: every driver supports it, and nothing this backend
+	// needs is newer. Asking for more is a way to fail on a machine that would
+	// have run the frame.
+	app.apiVersion = VK_API_VERSION_1_0;
+
+	const char *extensions[3];
+	uint32 numExtensions = 0;
+	extensions[numExtensions++] = VK_KHR_SURFACE_EXTENSION_NAME;
+	extensions[numExtensions++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+
+	bool32 validation = validationRequested();
+	const char *layers[1];
+	uint32 numLayers = 0;
+	if(validation){
+		if(layerAvailable("VK_LAYER_KHRONOS_validation")){
+			layers[numLayers++] = "VK_LAYER_KHRONOS_validation";
+			extensions[numExtensions++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+		}else{
+			logLine("the Khronos validation layer is not installed\n");
+			validation = 0;
+		}
+	}
+
+	VkInstanceCreateInfo info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+	info.pApplicationInfo = &app;
+	info.enabledExtensionCount = numExtensions;
+	info.ppEnabledExtensionNames = extensions;
+	info.enabledLayerCount = numLayers;
+	info.ppEnabledLayerNames = layers;
+
+	VkResult r = vkCreateInstance(&info, nil, &vk.instance);
+	if(r != VK_SUCCESS){
+		logLine("vkCreateInstance failed: %d\n", (int)r);
+		return 0;
+	}
+	deviceInfo.validation = validation;
+
+	if(validation){
+		VkDebugUtilsMessengerCreateInfoEXT dbg;
+		memset(&dbg, 0, sizeof(dbg));
+		dbg.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+		dbg.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT|
+		                      VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+		dbg.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT|
+		                  VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT|
+		                  VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+		dbg.pfnUserCallback = debugCallback;
+		PFN_vkCreateDebugUtilsMessengerEXT create =
+			(PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(vk.instance,
+				"vkCreateDebugUtilsMessengerEXT");
+		if(create)
+			create(vk.instance, &dbg, nil, &messenger);
+	}
+
+	// --- surface
+	VkWin32SurfaceCreateInfoKHR surfaceInfo;
+	memset(&surfaceInfo, 0, sizeof(surfaceInfo));
+	surfaceInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+	surfaceInfo.hinstance = GetModuleHandle(NULL);
+	surfaceInfo.hwnd = (HWND)window;
+	r = vkCreateWin32SurfaceKHR(vk.instance, &surfaceInfo, nil, &vk.surface);
+	if(r != VK_SUCCESS){
+		logLine("vkCreateWin32SurfaceKHR failed: %d\n", (int)r);
+		return 0;
+	}
+
+	// --- adapter
+	uint32 count = 0;
+	vkEnumeratePhysicalDevices(vk.instance, &count, nil);
+	if(count == 0){
+		logLine("no Vulkan device: the driver offers none\n");
+		return 0;
+	}
+	VkPhysicalDevice *devices = (VkPhysicalDevice*)malloc(sizeof(VkPhysicalDevice)*count);
+	vkEnumeratePhysicalDevices(vk.instance, &count, devices);
+	vk.phys = VK_NULL_HANDLE;
+	for(uint32 i = 0; i < count; i++){
+		VkPhysicalDeviceProperties props;
+		vkGetPhysicalDeviceProperties(devices[i], &props);
+		uint32 families = 0;
+		vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, nil);
+		VkQueueFamilyProperties *fams =
+			(VkQueueFamilyProperties*)malloc(sizeof(VkQueueFamilyProperties)*families);
+		vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, fams);
+		bool32 graphics = 0, present = 0;
+		uint32 family = 0;
+		for(uint32 f = 0; f < families; f++){
+			VkBool32 supportsPresent = 0;
+			vkGetPhysicalDeviceSurfaceSupportKHR(devices[i], f, vk.surface, &supportsPresent);
+			if((fams[f].queueFlags & VK_QUEUE_GRAPHICS_BIT) && supportsPresent){
+				graphics = 1;
+				present = 1;
+				family = f;
+				break;
+			}
+		}
+		free(fams);
+		logLine("adapter %u: %s (type %d, api %u.%u.%u, driver %u)\n", i,
+		        props.deviceName,
+		        (int)props.deviceType,
+		        (props.apiVersion >> 22) & 0x7F,
+		        (props.apiVersion >> 12) & 0x3FF,
+		        props.apiVersion & 0xFFF,
+		        props.driverVersion);
+		if(graphics && present && vk.phys == VK_NULL_HANDLE){
+			vk.phys = devices[i];
+			vk.queueFamily = family;
+			strncpy(deviceInfo.adapter, props.deviceName, sizeof(deviceInfo.adapter)-1);
+			deviceInfo.vendorId = props.vendorID;
+			deviceInfo.deviceId = props.deviceID;
+			deviceInfo.deviceType = (uint32)props.deviceType;
+			deviceInfo.apiVersion = props.apiVersion;
+			deviceInfo.driverVersion = props.driverVersion;
+		}
+	}
+	free(devices);
+	if(vk.phys == VK_NULL_HANDLE){
+		logLine("no adapter has a graphics queue that can present to this window\n");
+		return 0;
+	}
+
+	// --- device
+	float priority = 1.0f;
+	VkDeviceQueueCreateInfo queueInfo;
+	memset(&queueInfo, 0, sizeof(queueInfo));
+	queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+	queueInfo.queueFamilyIndex = vk.queueFamily;
+	queueInfo.queueCount = 1;
+	queueInfo.pQueuePriorities = &priority;
+
+	const char *deviceExtensions[1] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+
+	VkDeviceCreateInfo deviceInfoCreate;
+	memset(&deviceInfoCreate, 0, sizeof(deviceInfoCreate));
+	deviceInfoCreate.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+	deviceInfoCreate.queueCreateInfoCount = 1;
+	deviceInfoCreate.pQueueCreateInfos = &queueInfo;
+	deviceInfoCreate.enabledExtensionCount = 1;
+	deviceInfoCreate.ppEnabledExtensionNames = deviceExtensions;
+
+	r = vkCreateDevice(vk.phys, &deviceInfoCreate, nil, &vk.dev);
+	if(r != VK_SUCCESS){
+		logLine("vkCreateDevice failed: %d\n", (int)r);
+		return 0;
+	}
+	vkGetDeviceQueue(vk.dev, vk.queueFamily, 0, &vk.queue);
+
+	// --- pools, fences, semaphores
+	VkCommandPoolCreateInfo poolInfo;
+	memset(&poolInfo, 0, sizeof(poolInfo));
+	poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	poolInfo.queueFamilyIndex = vk.queueFamily;
+	if(vkCreateCommandPool(vk.dev, &poolInfo, nil, &vk.pool) != VK_SUCCESS)
+		return 0;
+	if(vkCreateCommandPool(vk.dev, &poolInfo, nil, &vk.uploadPool) != VK_SUCCESS)
+		return 0;
+
+	// The upload batch's fence: it is what says the staging buffers a texture
+	// upload used may be freed.
+	VkFenceCreateInfo uploadFenceInfo;
+	memset(&uploadFenceInfo, 0, sizeof(uploadFenceInfo));
+	uploadFenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	uploadFenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+	if(vkCreateFence(vk.dev, &uploadFenceInfo, nil, &vk.uploadFence) != VK_SUCCESS)
+		return 0;
+
+	VkCommandBufferAllocateInfo cba;
+	memset(&cba, 0, sizeof(cba));
+	cba.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cba.commandPool = vk.pool;
+	cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cba.commandBufferCount = NUM_BUFFERS;
+	if(vkAllocateCommandBuffers(vk.dev, &cba, vk.cmd) != VK_SUCCESS)
+		return 0;
+
+	for(uint32 i = 0; i < NUM_BUFFERS; i++){
+		VkFenceCreateInfo fenceInfo;
+		memset(&fenceInfo, 0, sizeof(fenceInfo));
+		fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+		fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+		if(vkCreateFence(vk.dev, &fenceInfo, nil, &vk.inFlight[i]) != VK_SUCCESS)
+			return 0;
+		VkSemaphoreCreateInfo semInfo;
+		memset(&semInfo, 0, sizeof(semInfo));
+		semInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+		if(vkCreateSemaphore(vk.dev, &semInfo, nil, &vk.imageAvailable[i]) != VK_SUCCESS)
+			return 0;
+	}
+
+	// The window already exists when the device opens, so its client area is the
+	// size to present at when the caller did not name one: creating the swap
+	// chain at a guessed size would only resize on the first frame.
+	if(width <= 0 || height <= 0){
+		RECT r;
+		if(window && GetClientRect((HWND)window, &r) &&
+		   r.right > r.left && r.bottom > r.top){
+			width = r.right - r.left;
+			height = r.bottom - r.top;
+			logLine("swap chain takes the window's client size %dx%d\n", width, height);
+		}
+	}
+	vk.extent.width = (uint32)(width > 0 ? width : 640);
+	vk.extent.height = (uint32)(height > 0 ? height : 480);
+	if(!createSwapchain())
+		return 0;
+
+	deviceInfo.real = 1;
+	deviceInfo.window = window;
+	vk.real = true;
+	logLine("adapter %s vendor 0x%04x device 0x%04x api %u.%u.%u validation %d\n",
+	        deviceInfo.adapter, deviceInfo.vendorId, deviceInfo.deviceId,
+	        (deviceInfo.apiVersion >> 22) & 0x7F,
+	        (deviceInfo.apiVersion >> 12) & 0x3FF,
+	        deviceInfo.apiVersion & 0xFFF,
+	        (int)deviceInfo.validation);
+	return 1;
+}
+
+static int
+deviceSystem(DeviceReq req, void *arg, int32 n)
+{
+	recordCall(CALL_DEVICE_SYSTEM);
+	lastDeviceRequest = (int32)req;
+
+	switch(req){
+	case DEVICEOPEN:
+		if(arg){
+			EngineOpenParams *params = (EngineOpenParams*)arg;
+			int32 w = params->width > 0 ? params->width : 0;
+			int32 h = params->height > 0 ? params->height : 0;
+			if(!openDevice(params->window, w, h)){
+				logLine("no usable device, the counted path takes over\n");
+				releaseAll();
+			}
+		}
+		return 1;
+
+	case DEVICEINIT:
+		if(vk.real && (!im2dOpen() || !objOpen()))
+			return 0;
+		return 1;
+
+	case DEVICEFINALIZE:
+		return 1;
+
+	case DEVICETERM:
+	case DEVICECLOSE:
+		releaseAll();
+		return 1;
+
+	case DEVICEGETNUMSUBSYSTEMS:
+		return 1;
+
+	case DEVICEGETCURRENTSUBSYSTEM:
+		return 0;
+
+	case DEVICESETSUBSYSTEM:
+		return n == 0;
+
+	case DEVICEGETSUBSSYSTEMINFO:
+		if(arg == nil)
+			return 0;
+		strncpy(((SubSystemInfo*)arg)->name,
+		        deviceInfo.real ? deviceInfo.adapter : "Vulkan (counted)",
+		        sizeof(((SubSystemInfo*)arg)->name)-1);
+		((SubSystemInfo*)arg)->name[sizeof(((SubSystemInfo*)arg)->name)-1] = '\0';
+		return 1;
+
+	case DEVICEGETNUMVIDEOMODES:
+		return 1;
+
+	case DEVICEGETCURRENTVIDEOMODE:
+		return 0;
+
+	case DEVICESETVIDEOMODE:
+		return n == 0;
+
+	case DEVICEGETVIDEOMODEINFO:
+		if(arg == nil)
+			return 0;
+		((VideoMode*)arg)->width = (int32)vk.extent.width;
+		((VideoMode*)arg)->height = (int32)vk.extent.height;
+		((VideoMode*)arg)->depth = 32;
+		((VideoMode*)arg)->flags = 0;	// windowed; the swap chain is not exclusive
+		return 1;
+
+	case DEVICEGETMAXMULTISAMPLINGLEVELS:
+	case DEVICEGETMULTISAMPLINGLEVELS:
+		return 1;
+
+	case DEVICESETMULTISAMPLINGLEVELS:
+		return n == 1;
+	}
+
+	return 0;
+}
+
+// The game asks for these through the immediate-mode API even when it only
+// draws 2D; the values are the defaults the other backends use.
+RGBA im3dMaterialColor = { 255, 255, 255, 255 };
+SurfaceProperties im3dSurfaceProps = { 1.0f, 1.0f, 1.0f };
+
+Device renderdevice = {
+	0.0f, 1.0f,
+	beginUpdate,
+	endUpdate,
+	clearCamera,
+	showRaster,
+	rasterRenderFast,
+	setRenderState,
+	getRenderState,
+	im2DRenderLine,
+	im2DRenderTriangle,
+	im2DRenderPrimitive,
+	im2DRenderIndexedPrimitive,
+	im3DTransformEntry,
+	im3DRenderPrimitiveEntry,
+	im3DRenderIndexedPrimitiveEntry,
+	im3DEndEntry,
+	deviceSystem
+};
+
+}
+}
+#endif	// RW_VULKAN
