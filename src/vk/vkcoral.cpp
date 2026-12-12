@@ -310,6 +310,17 @@ objSetShadowMap(Raster *cameraTexture)
 	shadowMapRaster = cameraTexture;
 }
 
+// The alpha function and reference every draw after this one carries into the
+// shader's per-draw constants (stateCache.alphaTestFunc / alphaTestRef, read in
+// vkobj.cpp when the object block is filled). The shader discards below the
+// reference, so a leaf quad contributes a leaf's silhouette to the shadow map.
+void
+objSetCasterAlpha(int32 func, uint32 ref)
+{
+	stateCache.alphaTestFunc = func;
+	stateCache.alphaTestRef = ref;
+}
+
 // --- drawing -------------------------------------------------------------
 
 static VkImageView

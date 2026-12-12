@@ -376,6 +376,14 @@ void coralClose(void);
 // depth pass wrote. Nil means the map is off and the shader reads a 1.0 depth.
 void objSetShadowMap(Raster *cameraTexture);
 
+// The alpha test a draw uses. The caster pass in CoralShadow draws a leaf
+// billboard through this pipeline, and without a reference the whole quad casts
+// a lid instead of a leaf, so the pass needs to say what the reference is.
+// 0 as a function means no test at all. It is set here rather than from the game
+// because the state's own identifiers (lnFUNC / lnREF / GSln / GSlnREF) live in
+// this backend and nowhere else.
+void objSetCasterAlpha(int32 func, uint32 ref);
+
 // The window depth snapshot Coral AO reads: copied after the world and before
 // the 2D, because the object draws inside the pass whose depth is an attachment.
 void captureDepthSnapshot(void);
