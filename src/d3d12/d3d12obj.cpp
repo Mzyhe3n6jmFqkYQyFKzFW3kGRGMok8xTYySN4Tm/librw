@@ -52,6 +52,27 @@ static const char *objSource =
 "	float4 alphaParams;	// alpha func, ref, use texture, 0\n"
 "	float4 fogColor;\n"
 "	float4 fogData;		// start, end, range, disable\n"
+"	float4 surface;		// ambient, specular, diffuse, 0\n"
+"};\n"
+"\n"
+"// The light record the Direct3D 9 and GL3 shaders share: colour and radius,\n"
+"// position and -cos(angle), direction and falloff clamp. Only the directional\n"
+"// entries are filled here so far; the layout is theirs so that points and\n"
+"// spots are a fill, not a rewrite.\n"
+"struct LightVS\n"
+"{\n"
+"	float4 color;\n"
+"	float4 position;\n"
+"	float4 direction;\n"
+"};\n"
+"\n"
+"cbuffer Lights : register(b2)\n"
+"{\n"
+"	float4x4 world;\n"
+"	float4x4 normalMat;\n"
+"	float4 ambient;\n"
+"	float4 lightCounts;	// x: directionals\n"
+"	LightVS lights[8];\n"
 "};\n"
 "\n"
 "struct VSIn\n"
@@ -75,7 +96,17 @@ static const char *objSource =
 "	VSOut o;\n"
 "	float4 p = mul(transform, float4(i.pos, 1.0));\n"
 "	o.pos = p;\n"
-"	o.color = i.color * matColour;\n"
+"\n"
+"	// The Direct3D 9 default vertex shader, term for term: the prelight, the\n"
+"	// ambient scaled by the surface's ambient, then each directional light's\n"
+"	// N.L scaled by the surface's diffuse, clamped before the material colour.\n"
+"	float3 N = normalize(mul(normalMat, float4(i.normal, 0.0)).xyz);\n"
+"	float3 c = i.color.rgb + ambient.rgb*surface.x;\n"
+"	[loop] for(int l = 0; l < (int)lightCounts.x; l++)\n"
+"		c += max(0.0, dot(N, -lights[l].direction.xyz))*\n"
+"		     lights[l].color.rgb*surface.y;\n"
+"	o.color = float4(saturate(c)*matColour.rgb, i.color.a*matColour.a);\n"
+"\n"
 "	o.uv = i.uv;\n"
 "	o.fog = clamp((p.w - fogData.y) * fogData.z, fogData.w, 1.0);\n"
 "	return o;\n"
@@ -254,10 +285,116 @@ struct ObjectConstants
 	float alphaParams[4];
 	float fogColor[4];
 	float fogData[4];
+	float surface[4];
 };
 
+// The per-atomic light block: the atomic's matrices, the world's ambient, and
+// the directional lights that reach it. Matches `cbuffer Lights` exactly.
+struct LightVS
+{
+	float color[4];
+	float position[4];
+	float direction[4];
+};
+
+struct LightBlock
+{
+	float world[16];
+	float normal[16];
+	float ambient[4];
+	float counts[4];
+	LightVS lights[8];
+};
+
+// A permanent, always valid block. The object shader reads the light buffer for
+// every draw, including the Im3D ones that happen before a frame is open, and a
+// constant buffer view at a zero address is a fault on the GPU, not a blank
+// pixel. This one is uploaded once and holds identity matrices, black ambient
+// and no lights, which lights nothing and leaves the frame as it was.
+static ID3D12Resource *lightFallback;
+static D3D12_GPU_VIRTUAL_ADDRESS lightFallbackGpu;
+
+static bool32
+createLightFallback(void)
+{
+	D3D12_HEAP_PROPERTIES heap;
+	memset(&heap, 0, sizeof(heap));
+	heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+	D3D12_RESOURCE_DESC desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	desc.Width = sizeof(LightBlock) > 256 ? sizeof(LightBlock) : 256;
+	desc.Height = 1;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	if(FAILED(d12.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+	                                           &desc,
+	                                           D3D12_RESOURCE_STATE_GENERIC_READ,
+	                                           nil,
+	                                           IID_PPV_ARGS(&lightFallback))))
+		return 0;
+
+	void *p;
+	if(FAILED(lightFallback->Map(0, nil, &p)))
+		return 0;
+	memset(p, 0, (size_t)desc.Width);
+	float *f = (float*)p;
+	f[0] = 1.0f; f[5] = 1.0f; f[10] = 1.0f; f[15] = 1.0f;	// world
+	f[16] = 1.0f; f[21] = 1.0f; f[26] = 1.0f; f[31] = 1.0f;	// normal
+	f[32] = 0.0f; f[33] = 0.0f; f[34] = 0.0f; f[35] = 1.0f;	// ambient
+	// f[36..39] stays zero: no lights, so the shader adds nothing.
+	lightFallback->Unmap(0, nil);
+	lightFallbackGpu = lightFallback->GetGPUVirtualAddress();
+	return 1;
+}
+
+static D3D12_GPU_VIRTUAL_ADDRESS
+uploadLightBlock(const RawMatrix *world, const RGBAf *ambient,
+                 Light **directionals, int32 numDirectionals)
+{
+	void *cpu;
+	D3D12_GPU_VIRTUAL_ADDRESS gpu;
+	if(!allocConstants(sizeof(LightBlock), &cpu, &gpu))
+		return 0;
+	LightBlock *b = (LightBlock*)cpu;
+	memcpy(b->world, world, sizeof(b->world));
+	// The Direct3D 9 shader lights with the world matrix itself: for a rotation
+	// and a uniform scale that is the right normal matrix once normalised, and
+	// it is what the other two backends feed their shaders.
+	memcpy(b->normal, world, sizeof(b->world));
+	b->ambient[0] = ambient->red;
+	b->ambient[1] = ambient->green;
+	b->ambient[2] = ambient->blue;
+	b->ambient[3] = 1.0f;
+	b->counts[0] = (float)numDirectionals;
+	b->counts[1] = 0.0f;
+	b->counts[2] = 0.0f;
+	b->counts[3] = 0.0f;
+
+	for(int32 i = 0; i < numDirectionals && i < 8; i++){
+		Light *l = directionals[i];
+		b->lights[i].color[0] = l->color.red;
+		b->lights[i].color[1] = l->color.green;
+		b->lights[i].color[2] = l->color.blue;
+		b->lights[i].color[3] = 0.0f;
+		b->lights[i].position[0] = 0.0f;
+		b->lights[i].position[1] = 0.0f;
+		b->lights[i].position[2] = 0.0f;
+		b->lights[i].position[3] = 1.0f;
+		V3d at = l->getFrame()->getLTM()->at;
+		b->lights[i].direction[0] = at.x;
+		b->lights[i].direction[1] = at.y;
+		b->lights[i].direction[2] = at.z;
+		b->lights[i].direction[3] = 0.0f;
+	}
+	return gpu;
+}
+
 static void
-fillConstants(ObjectConstants *c, const float *combined, RGBA colour, bool32 textured)
+fillConstants(ObjectConstants *c, const float *combined, RGBA colour,
+              bool32 textured, const SurfaceProperties *props)
 {
 	memcpy(c->transform, combined, sizeof(c->transform));
 
@@ -270,6 +407,20 @@ fillConstants(ObjectConstants *c, const float *combined, RGBA colour, bool32 tex
 	c->alphaParams[1] = stateCache.alphaTestRef/255.0f;
 	c->alphaParams[2] = textured ? 1.0f : 0.0f;
 	c->alphaParams[3] = 0.0f;
+
+	// The material's own surface response. A material without one leaves the
+	// frame exactly as it was before lighting existed: ambient 0, diffuse 0.
+	if(props){
+		c->surface[0] = props->ambient;
+		c->surface[1] = props->specular;
+		c->surface[2] = props->diffuse;
+		c->surface[3] = 0.0f;
+	}else{
+		c->surface[0] = 0.0f;
+		c->surface[1] = 0.0f;
+		c->surface[2] = 0.0f;
+		c->surface[3] = 0.0f;
+	}
 
 	RGBA fog = stateCache.fogColor;
 	c->fogColor[0] = fog.red/255.0f;
@@ -290,7 +441,8 @@ fillConstants(ObjectConstants *c, const float *combined, RGBA colour, bool32 tex
 }
 
 static void
-bindObject(const float *combined, RGBA colour, Raster *texture)
+bindObject(const float *combined, RGBA colour, Raster *texture,
+           const SurfaceProperties *props, D3D12_GPU_VIRTUAL_ADDRESS lights)
 {
 	d12.list->SetGraphicsRootSignature(d12.objRoot);
 
@@ -307,8 +459,27 @@ bindObject(const float *combined, RGBA colour, Raster *texture)
 	d12.list->SetGraphicsRootDescriptorTable(1, srvGpu(srv));
 
 	ObjectConstants constants;
-	fillConstants(&constants, combined, colour, textured);
-	d12.list->SetGraphicsRoot32BitConstants(2, 32, &constants, 0);
+	fillConstants(&constants, combined, colour, textured, props);
+	d12.list->SetGraphicsRoot32BitConstants(2, 36, &constants, 0);
+	d12.list->SetGraphicsRootConstantBufferView(
+		3, lights != 0 ? lights : lightFallbackGpu);
+}
+
+// A block with no lights, for the pipelines that are not lit geometry: the
+// shader then outputs exactly the prelight and the material colour, which is
+// what the object shader did before lighting existed.
+static D3D12_GPU_VIRTUAL_ADDRESS
+uploadUnlitBlock(void)
+{
+	RawMatrix identity;
+	identity.right.x = 1.0f; identity.right.y = 0.0f; identity.right.z = 0.0f; identity.rightw = 0.0f;
+	identity.up.x = 0.0f; identity.up.y = 1.0f; identity.up.z = 0.0f; identity.upw = 0.0f;
+	identity.at.x = 0.0f; identity.at.y = 0.0f; identity.at.z = 1.0f; identity.atw = 0.0f;
+	identity.pos.x = 0.0f; identity.pos.y = 0.0f; identity.pos.z = 0.0f; identity.posw = 1.0f;
+	static const RGBAf black = { 0.0f, 0.0f, 0.0f, 1.0f };
+	D3D12_GPU_VIRTUAL_ADDRESS gpu =
+		uploadLightBlock(&identity, &black, nil, 0);
+	return gpu != 0 ? gpu : lightFallbackGpu;
 }
 
 // One draw from a run of vertices already in the ring.
@@ -435,7 +606,7 @@ im3dRenderPrimitive(PrimitiveType primType)
 	if(!im3dValid)
 		return;
 	RGBA white = makeRGBA(255, 255, 255, 255);
-	bindObject(im3dMatrix, white, stateCache.texture);
+	bindObject(im3dMatrix, white, stateCache.texture, nil, uploadUnlitBlock());
 
 	if(primType == PRIMTYPETRIFAN){
 		// Direct3D 12 has no fan topology.
@@ -466,7 +637,7 @@ im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndic
 		im3dExpanded[i] = im3dVertices[idx[i]];
 
 	RGBA white = makeRGBA(255, 255, 255, 255);
-	bindObject(im3dMatrix, white, stateCache.texture);
+	bindObject(im3dMatrix, white, stateCache.texture, nil, uploadUnlitBlock());
 
 	uint32 off = 0;
 	uploadVerticesRing(im3dExpanded, n, sizeof(Im3DVertex), &off);
@@ -611,6 +782,49 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	ib.SizeInBytes = header->totalNumIndex*2;
 	ib.Format = DXGI_FORMAT_R16_UINT;
 
+	// The world's lights for this atomic, asked for exactly the way the other
+	// two backends ask: one enumerate call, ambient added up out of it, the
+	// directional lights that reach this atomic. A geometry without the light
+	// flag gets an empty set, which is what the Direct3D 9 shader is given for
+	// the same geometry.
+	WorldLights lightData;
+	Light *directionals[8];
+	Light *locals[8];
+	lightData.directionals = directionals;
+	lightData.numDirectionals = 8;
+	lightData.locals = locals;
+	lightData.numLocals = 8;
+	lightData.numAmbients = 0;
+	lightData.ambient.red = 0.0f;
+	lightData.ambient.green = 0.0f;
+	lightData.ambient.blue = 0.0f;
+	lightData.ambient.alpha = 1.0f;
+	// Nothing is lit unless the enumeration below fills these in: uploading an
+	// empty slot with the initial count still set would read eight pointers off
+	// the stack and call them lights.
+	lightData.numDirectionals = 0;
+	lightData.numLocals = 0;
+	if((atomic->geometry->flags & Geometry::LIGHT) && engine->currentWorld){
+		lightData.numDirectionals = 8;
+		lightData.numLocals = 8;
+		((World*)engine->currentWorld)->enumerateLights(atomic, &lightData);
+	}
+	// A way to draw the frame with the lights off from the same build: the
+	// lighting port is measurable only as a delta, and a delta needs both
+	// halves from one binary.
+	if(getenv("REVC_D3D12_NOLIGHT") != nil){
+		lightData.numDirectionals = 0;
+		lightData.numLocals = 0;
+		lightData.ambient.red = 0.0f;
+		lightData.ambient.green = 0.0f;
+		lightData.ambient.blue = 0.0f;
+	}
+
+	D3D12_GPU_VIRTUAL_ADDRESS lights = uploadLightBlock(
+		&world, &lightData.ambient, directionals, lightData.numDirectionals);
+	if(lights == 0)
+		lights = lightFallbackGpu;
+
 	InstanceMesh *inst = header->meshes;
 	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
 		Material *m = inst->material;
@@ -618,7 +832,8 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 			continue;
 		d12.list->SetPipelineState(d12.objPSO);
 		bindObject((const float*)&combined, m->color,
-		           m->texture ? m->texture->raster : nil);
+		           m->texture ? m->texture->raster : nil,
+		           &m->surfaceProps, lights);
 		d12.list->IASetVertexBuffers(0, 1, &vb);
 		d12.list->IASetIndexBuffer(&ib);
 		d12.list->IASetPrimitiveTopology(header->strip ?
@@ -773,7 +988,9 @@ objOpen(void)
 	if(!d12.real)
 		return 1;
 	coralOpen();
-	return createObjectPipeline();
+	if(!createObjectPipeline())
+		return 0;
+	return createLightFallback();
 }
 
 void
@@ -799,6 +1016,11 @@ objClose(void)
 	}
 	coralClose();
 	if(d12.objRoot){ d12.objRoot->Release(); d12.objRoot = nil; }
+	if(lightFallback){
+		lightFallback->Release();
+		lightFallback = nil;
+		lightFallbackGpu = 0;
+	}
 }
 
 }

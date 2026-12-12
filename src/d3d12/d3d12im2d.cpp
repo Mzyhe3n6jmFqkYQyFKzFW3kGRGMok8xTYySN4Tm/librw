@@ -123,7 +123,7 @@ createRootSignature(bool32 clamp, ID3D12RootSignature **out)
 	// Three root parameters, shared by the 2D and the object pipelines: the 2D
 	// constant block, the texture table, and the object block. A shader reads
 	// the one it was written for and ignores the other.
-	D3D12_ROOT_PARAMETER params[3];
+	D3D12_ROOT_PARAMETER params[4];
 	memset(params, 0, sizeof(params));
 
 	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -148,8 +148,16 @@ createRootSignature(bool32 clamp, ID3D12RootSignature **out)
 	params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	params[2].Constants.ShaderRegister = 1;
 	params[2].Constants.RegisterSpace = 0;
-	params[2].Constants.Num32BitValues = 32;
+	params[2].Constants.Num32BitValues = 36;
 	params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+	// b2: the object pipeline's light block - the atomic's matrices, the
+	// world's ambient and the lights that reach it. Per atomic, from the frame's
+	// constant ring; the 2D pipeline never reads it.
+	params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	params[3].Descriptor.ShaderRegister = 2;
+	params[3].Descriptor.RegisterSpace = 0;
+	params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
 	D3D12_STATIC_SAMPLER_DESC sampler;
 	memset(&sampler, 0, sizeof(sampler));
@@ -172,7 +180,7 @@ createRootSignature(bool32 clamp, ID3D12RootSignature **out)
 
 	D3D12_ROOT_SIGNATURE_DESC desc;
 	memset(&desc, 0, sizeof(desc));
-	desc.NumParameters = 3;
+	desc.NumParameters = 4;
 	desc.pParameters = params;
 	desc.NumStaticSamplers = 1;
 	desc.pStaticSamplers = &sampler;
