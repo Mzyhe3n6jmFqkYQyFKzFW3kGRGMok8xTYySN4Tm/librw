@@ -278,13 +278,19 @@ createObjectPipeline(const PipeKey *key)
 static VkPipeline
 pipelineFor(uint32 topology)
 {
+	// The state comes from the cache the engine fills, with the two fields the
+	// reference backend pins: no culling (the map was proven with it off, and a
+	// winding mistake is invisible that way) and depth test on. The blend and
+	// the depth write are the engine's: a shadow quad is source-alpha over
+	// inverse and writes no depth, and drawing it opaque is what turns the
+	// street's shadows into black holes.
 	PipeKey key;
 	key.topology = topology;
 	key.srcBlend = (uint32)stateCache.srcBlend;
 	key.dstBlend = (uint32)stateCache.destBlend;
 	key.zWrite = stateCache.zWrite != 0;
-	key.zTest = stateCache.zTest != 0;
-	key.cull = (uint32)stateCache.cullMode;
+	key.zTest = 1;
+	key.cull = CULLNONE;
 
 	for(uint32 i = 0; i < numPipes; i++)
 		if(pipes[i].key.topology == key.topology &&
@@ -711,10 +717,23 @@ static void
 pipeInstance(ObjPipeline *pipe, Atomic *atomic)
 {
 	Geometry *geo = atomic->geometry;
-	if(geo == nil || (geo->flags & Geometry::NATIVE) == 0)
+	if(geo == nil)
 		return;
+	// Already instanced: the geometry carries data for this pipeline.
+	if(geo->flags & Geometry::NATIVE)
+		return;
+
 	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
 	if(header && header->platform != PLATFORM_VULKAN){
+		// Data from another backend: it is not ours to read.
+		pipe->uninstanceCB(geo, header);
+		rwFree(header);
+		geo->instData = nil;
+		header = nil;
+	}
+	if(header && header->serialNumber != geo->meshHeader->serialNum){
+		// The mesh changed under us; throw the instance data away and build it
+		// again.
 		pipe->uninstanceCB(geo, header);
 		rwFree(header);
 		geo->instData = nil;
@@ -722,12 +741,8 @@ pipeInstance(ObjPipeline *pipe, Atomic *atomic)
 	}
 	if(geo->instData == nil){
 		header = rwNewT(InstanceDataHeader, 1, memHint(MEMDUR_EVENT, ID_GEOMETRY));
+		memset(header, 0, sizeof(*header));
 		header->platform = PLATFORM_VULKAN;
-		header->vertexBuffer = VK_NULL_HANDLE;
-		header->vertexMemory = VK_NULL_HANDLE;
-		header->indexBuffer = VK_NULL_HANDLE;
-		header->indexMemory = VK_NULL_HANDLE;
-		header->meshes = nil;
 		geo->instData = header;
 		pipe->instanceCB(geo, header, 0);
 	}else if(geo->lockedSinceInst){
