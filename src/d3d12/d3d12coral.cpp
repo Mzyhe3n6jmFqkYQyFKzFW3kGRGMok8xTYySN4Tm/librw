@@ -302,12 +302,19 @@ float CoralShadowFactorFar(float3 worldPos, float3 normal, float2 px)
 	if(shadowTexel.w < 0.5)
 		return 1.0;
 	float texelWorld = shadowTexel.x * shadowDepth.z;
-	// One and a half texels along the normal, before the projection: the map's
-	// texel is what a receiver's own surface spans, and stepping off it is what
-	// keeps a caster from shadowing itself. Fixed, because a larger step is
-	// peter-panning - a car's shadow lifting off its tyres.
+	// The step along the normal is the texel's footprint on the receiver, which
+	// is texelWorld / N.L on a surface tilted away from the light - the same
+	// quantity the bias is made of. It was a constant 1.5 texels, which is right
+	// for the ground and far too small for a facade seen nearly edge-on from the
+	// sun: the sample then lands inside the receiver's own texel and the surface
+	// shadows itself in stripes. Capped at four texels, because a step that
+	// keeps growing lifts the shadow off the caster it belongs to.
+	float cosSun = saturate(dot(normal, -shadowDirection.xyz));
+	float stepTexels = 1.5f / max(cosSun, 0.15f);
+	if(stepTexels > 4.0f)
+		stepTexels = 4.0f;
 	float3 sc = CoralShadowCoordOf(shadowRow0, shadowRow1, shadowRow2,
-	                               worldPos + normal * (texelWorld * 1.5));
+	                               worldPos + normal * (texelWorld * stepTexels));
 	if(any(sc < 0.0) || any(sc > 1.0))
 		return 1.0;
 	// The receiver's own depth spans texelWorld / N.L light-axis metres across
@@ -318,6 +325,13 @@ float CoralShadowFactorFar(float3 worldPos, float3 normal, float2 px)
 	float cosSun = saturate(dot(normal, -shadowDirection.xyz));
 	float slope = min(shadowBias.y / max(cosSun, 0.1), 2.0 * shadowBias.y);
 	float bias = (shadowBias.x + slope) / shadowDepth.y;
+	// And the receiver's own depth across one screen pixel: fwidth is exactly
+	// the quantity that causes acne where a surface is nearly edge-on, it needs
+	// no pose constant, and it is combined with the texel term rather than
+	// replacing it. The larger of the two, because either can dominate.
+	float deriv = fwidth(sc.z) * 2.0;
+	if(deriv > bias)
+		bias = deriv;
 	float receiver = sc.z - bias;
 
 	// The penumbra's width comes from every blocker search tap, averaged, not
@@ -1301,7 +1315,11 @@ createShadowMap(int32 resolution)
 		pso.PS.pShaderBytecode = nil;
 		pso.PS.BytecodeLength = 0;
 		pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-		pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		// The depth pass keeps the back faces: the map then stores the far
+		// side of a caster, so a receiver never competes with its own front
+		// face and the surface cannot shadow itself. That is the acne killer;
+		// a bias large enough to do the same job turns the shadow into a decal.
+		pso.RasterizerState.CullMode = D3D12_CULL_MODE_FRONT;
 		pso.RasterizerState.DepthClipEnable = TRUE;
 		pso.DepthStencilState.DepthEnable = TRUE;
 		pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
