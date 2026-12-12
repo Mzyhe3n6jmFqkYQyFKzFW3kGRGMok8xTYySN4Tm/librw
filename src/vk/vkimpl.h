@@ -146,6 +146,8 @@ struct DeviceState
 	Ring vertexRing;
 	Ring constRing;
 
+	uint64 objDrawCalls;
+
 	LARGE_INTEGER frameStart;
 };
 
@@ -240,6 +242,19 @@ void im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flag
 void im3dRenderPrimitive(PrimitiveType primType);
 void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);
 void im3dEnd(void);
+
+// A descriptor set for one draw's texture, written into the frame's pool. Nil
+// when the pool is exhausted. The image is put into the read layout here if it
+// is not already in it, which is what keeps a texture that arrived mid-frame
+// sampleable.
+VkDescriptorSet textureSetFor(Raster *tex);
+
+// The sampler the state cache asks for: point/linear x clamp/wrap.
+VkDescriptorSet samplerSetForState(void);
+
+// A block of the frame's constant ring, 256-byte aligned as a dynamic offset
+// requires. The block is the caller's to fill.
+uint32 vkAllocConstants(uint32 size, uint8 **cpu);
 
 }	// namespace vulkan
 }	// namespace rw

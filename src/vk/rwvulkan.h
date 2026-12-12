@@ -240,6 +240,51 @@ Image *rasterToImage(Raster *raster);
 // into a BC image instead of going through an Image.
 void allocateDXT(Raster *raster, int32 dxt, int32 numLevels, bool32 hasAlpha);
 
+// The per-geometry GPU data behind Geometry::instData: one vertex and one index
+// buffer, and the mesh ranges inside them.
+struct InstanceMesh
+{
+	uint32 startIndex;	// into the index buffer
+	uint32 numIndices;
+	uint32 minVert;		// the base vertex the indices were rebased on
+	uint32 numVertices;
+	int32 vertexAlpha;	// any vertex in the range has alpha below 255
+	Material *material;
+};
+
+struct InstanceDataHeader : rw::InstanceDataHeader
+{
+	uint32 serialNumber;
+	uint32 numMeshes;
+	uint32 totalNumVertex;
+	uint32 totalNumIndex;
+	bool32 strip;		// triangle strip, otherwise triangle list
+	uint32 stride;
+	VkHandle vertexBuffer;
+	VkHandle vertexMemory;
+	VkHandle indexBuffer;
+	VkHandle indexMemory;
+	InstanceMesh *meshes;
+};
+
+// The object pipeline: one vertex layout for the world and for Im3D, because
+// both fill the same Im3DVertex the Direct3D 9 path does.
+class ObjPipeline : public rw::ObjPipeline
+{
+public:
+	void init(void);
+	static ObjPipeline *create(void);
+
+	void (*instanceCB)(Geometry *geo, InstanceDataHeader *header, bool32 reinstance);
+	void (*uninstanceCB)(Geometry *geo, InstanceDataHeader *header);
+	void (*renderCB)(Atomic *atomic, InstanceDataHeader *header);
+};
+
+void defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinstance);
+void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
+void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
+ObjPipeline *makeDefaultPipeline(void);
+
 }	// namespace vulkan
 }	// namespace rw
 

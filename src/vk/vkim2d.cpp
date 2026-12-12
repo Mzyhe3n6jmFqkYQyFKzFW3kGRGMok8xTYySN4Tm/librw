@@ -544,6 +544,12 @@ allocConstants(uint32 size, uint8 **cpu)
 	return offset;
 }
 
+uint32
+vkAllocConstants(uint32 size, uint8 **cpu)
+{
+	return allocConstants(size, cpu);
+}
+
 static uint32
 setConstants(void)
 {
@@ -611,6 +617,68 @@ samplerStateOf(void)
 	bool32 wrap = stateCache.textureAddressU != 1 || stateCache.textureAddressV != 1;
 	bool32 linear = stateCache.textureFilter != 0;
 	return (wrap ? 2u : 0u) | (linear ? 1u : 0u);
+}
+
+VkDescriptorSet
+samplerSetForState(void)
+{
+	return vk.samplerSets[samplerStateOf()];
+}
+
+// One draw's texture: a set from the frame's pool, with the image in the layout
+// the descriptor promises. Both the 2D and the object path come through here,
+// so a texture is transitioned in one place and cannot be sampled undefined by
+// one path after the other path fixed it.
+VkDescriptorSet
+textureSetFor(Raster *tex)
+{
+	VkImageView view = whiteView;
+	if(tex && tex->type != Raster::CAMERA){
+		RasterExt *ext = getRasterExt(tex);
+		if(ext && ext->view){
+			view = (VkImageView)ext->view;
+			if(ext->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
+				transitionImage(vk.cmd[vk.frame], (VkImage)ext->image,
+				                (VkImageLayout)ext->layout,
+				                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+				ext->layout = (int32)VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			}
+		}
+	}
+	if(view == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+
+	VkDescriptorSetAllocateInfo allocInfo;
+	memset(&allocInfo, 0, sizeof(allocInfo));
+	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocInfo.descriptorPool = vk.framePool[vk.frame];
+	allocInfo.descriptorSetCount = 1;
+	allocInfo.pSetLayouts = &vk.setLayouts[DESC_SET_TEXTURES];
+	VkDescriptorSet set;
+	if(vkAllocateDescriptorSets(vk.dev, &allocInfo, &set) != VK_SUCCESS){
+		static bool32 said;
+		if(!said){
+			said = 1;
+			printf("vulkan: out of per-frame descriptor sets (%d)\n",
+			       MAX_DESC_SETS_PER_FRAME);
+		}
+		return VK_NULL_HANDLE;
+	}
+
+	VkDescriptorImageInfo imageInfo;
+	memset(&imageInfo, 0, sizeof(imageInfo));
+	imageInfo.imageView = view;
+	imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	VkWriteDescriptorSet write;
+	memset(&write, 0, sizeof(write));
+	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	write.dstSet = set;
+	write.dstBinding = 0;
+	write.descriptorCount = 1;
+	write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	write.pImageInfo = &imageInfo;
+	vkUpdateDescriptorSets(vk.dev, 1, &write, 0, nil);
+	return set;
 }
 
 static uint32
@@ -693,61 +761,11 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	vkCmdBindVertexBuffers(vk.cmd[vk.frame], 0, 1, &vk.vertexRing.buffer, &offset);
 
 	// The texture's set, written for this draw out of the frame's pool.
-	VkDescriptorSetAllocateInfo allocInfo;
-	memset(&allocInfo, 0, sizeof(allocInfo));
-	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-	allocInfo.descriptorPool = vk.framePool[vk.frame];
-	allocInfo.descriptorSetCount = 1;
-	allocInfo.pSetLayouts = &vk.setLayouts[DESC_SET_TEXTURES];
-	VkDescriptorSet textureSet;
-	if(vkAllocateDescriptorSets(vk.dev, &allocInfo, &textureSet) != VK_SUCCESS){
-		static bool32 said;
-		if(!said){
-			said = 1;
-			printf("vulkan: out of per-frame descriptor sets (%d)\n",
-			       MAX_DESC_SETS_PER_FRAME);
-		}
-		return;
-	}
-
-	VkImageView view = whiteView;
-	Raster *tex = stateCache.texture;
-	if(tex && tex->type != Raster::CAMERA){
-		RasterExt *ext = getRasterExt(tex);
-		if(ext && ext->view){
-			view = (VkImageView)ext->view;
-			// The safety net for the invariant every draw depends on: an image a
-			// descriptor names as SHADER_READ_ONLY has to be in that layout. A
-			// texture is primed when it is created, but one that arrives between
-			// two upload batches can still be undefined here, and a layout
-			// transition per texture per frame costs nothing compared with an
-			// undefined read.
-			if(ext->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
-				transitionImage(vk.cmd[vk.frame], (VkImage)ext->image,
-				                (VkImageLayout)ext->layout,
-				                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-				ext->layout = (int32)VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-			}
-		}
-	}
-	if(view == VK_NULL_HANDLE)
+	VkDescriptorSet textureSet = textureSetFor(stateCache.texture);
+	if(textureSet == VK_NULL_HANDLE)
 		return;
 
-	VkDescriptorImageInfo imageInfo;
-	memset(&imageInfo, 0, sizeof(imageInfo));
-	imageInfo.imageView = view;
-	imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	VkWriteDescriptorSet write;
-	memset(&write, 0, sizeof(write));
-	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-	write.dstSet = textureSet;
-	write.dstBinding = 0;
-	write.descriptorCount = 1;
-	write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-	write.pImageInfo = &imageInfo;
-	vkUpdateDescriptorSets(vk.dev, 1, &write, 0, nil);
-
-	VkDescriptorSet sets[3] = { vk.paramsSet, textureSet, vk.samplerSets[samplerStateOf()] };
+	VkDescriptorSet sets[3] = { vk.paramsSet, textureSet, samplerSetForState() };
 	uint32 dynamicOffset = constOffset;
 	vkCmdBindDescriptorSets(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS,
 	                        vk.pipeLayout, 0, 3, sets, 1, &dynamicOffset);

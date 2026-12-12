@@ -39,6 +39,8 @@ DXC_FLAGS = [
 SHADERS = [
     ("im2d", "VSMain", "vs_6_0", "im2d_vs"),
     ("im2d", "PSMain", "ps_6_0", "im2d_ps"),
+    ("obj", "VSMain", "vs_6_0", "obj_vs"),
+    ("obj", "PSMain", "ps_6_0", "obj_ps"),
 ]
 
 
