@@ -649,19 +649,29 @@ im2dNewFrame(void)
 		vkResetDescriptorPool(vk.dev, vk.framePool[vk.frame], 0);
 }
 
-// A block of the constant ring, 256-byte aligned as the dynamic offset expects.
+// A block of the constant ring, 256-byte aligned as a dynamic offset expects.
 static uint32
 allocConstants(uint32 size, uint8 **cpu)
 {
 	uint64 bytes = (uint64)((size + 255) & ~255u);
-	if(vk.constRing.used + bytes > vk.constRing.size){
-		// The frame is already being recorded, so the ring wraps to the start.
-		// Everything already recorded refers to blocks before the wrap, which
-		// the GPU reads from the same buffer, so a wrap inside one frame is
-		// safe as long as the ring is larger than a frame's constants.
+	// The ring is split into one region per in-flight frame. A frame's blocks
+	// must not land where the previous frame's draws are still reading them
+	// from: the fence that passed when this frame began is two frames old, so
+	// its own region is free while the other slot's is still in flight. Sharing
+	// one region between the two made an object drawn with the next frame's
+	// constants - which reads as models jumping.
+	uint64 capacity = vk.constRing.size / NUM_BUFFERS;
+	uint64 base = (uint64)vk.frame * capacity;
+	if(vk.constRing.used + bytes > capacity){
+		static bool32 said;
+		if(!said){
+			said = 1;
+			logLine("vulkan: a frame's constant region is full (%llu bytes); its blocks are reused\n",
+			        (unsigned long long)capacity);
+		}
 		vk.constRing.used = 0;
 	}
-	uint32 offset = (uint32)vk.constRing.used;
+	uint32 offset = (uint32)(base + vk.constRing.used);
 	*cpu = vk.constRing.ptr + offset;
 	vk.constRing.used += bytes;
 	return offset;
@@ -902,9 +912,21 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 
 	uint64 bytes = (uint64)numVertices*sizeof(Im2DVertex);
 	bytes = (bytes + 15) & ~15ULL;
-	if(vk.vertexRing.used + bytes > vk.vertexRing.size)
+	// One region of the vertex ring per in-flight frame, for the same reason the
+	// constants have one: the other slot's draws are still reading their own
+	// region when this frame is recorded.
+	uint64 capacity = vk.vertexRing.size / NUM_BUFFERS;
+	uint64 base = (uint64)vk.frame * capacity;
+	if(vk.vertexRing.used + bytes > capacity){
+		static bool32 said;
+		if(!said){
+			said = 1;
+			logLine("vulkan: a frame's vertex region is full (%llu bytes); its vertices are reused\n",
+			        (unsigned long long)capacity);
+		}
 		vk.vertexRing.used = 0;
-	uint64 vertexOffset = vk.vertexRing.used;
+	}
+	uint64 vertexOffset = base + vk.vertexRing.used;
 	memcpy(vk.vertexRing.ptr + vertexOffset, vertices, (size_t)numVertices*sizeof(Im2DVertex));
 	vk.vertexRing.used += bytes;
 

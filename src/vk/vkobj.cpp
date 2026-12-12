@@ -658,9 +658,22 @@ static uint64
 ringUpload(const void *data, uint64 bytes)
 {
 	bytes = (bytes + 15) & ~15ULL;
-	if(vk.vertexRing.used + bytes > vk.vertexRing.size)
+	// Each in-flight frame writes its own region of the ring. A single region
+	// beginning again at zero would put this frame's skinned vertices under the
+	// previous frame's draws, which still hold their offsets - and that is the
+	// jump: a ped drawn with the next frame's pose, or with another ped's.
+	uint64 capacity = vk.vertexRing.size / NUM_BUFFERS;
+	uint64 base = (uint64)vk.frame * capacity;
+	if(vk.vertexRing.used + bytes > capacity){
+		static bool32 said;
+		if(!said){
+			said = 1;
+			logLine("vulkan: a frame's vertex region is full (%llu bytes); its vertices are reused\n",
+			        (unsigned long long)capacity);
+		}
 		vk.vertexRing.used = 0;
-	uint64 offset = vk.vertexRing.used;
+	}
+	uint64 offset = base + vk.vertexRing.used;
 	memcpy(vk.vertexRing.ptr + offset, data, (size_t)bytes);
 	vk.vertexRing.used += bytes;
 	return offset;
