@@ -1172,6 +1172,11 @@ objEndAtomic(void)
 // descriptor carries no format.
 static uint32 shadowSrv = 0xFFFFFFFF;
 static float shadowRowsSrc[12];
+// The last frame's ground point under the camera and whether there is one, so
+// the map dump can print the same compare the shader made for a grid across the
+// road: receiver depth, stored depth, bias in metres, factor.
+static float shadowProbeCentre[3];
+static bool32 shadowProbeHave;
 
 uint32
 shadowSrvSlot(void)
@@ -1347,6 +1352,10 @@ shadowBegin(int32 resolution, const float rows[12])
 				float d = rows[8]*g.x + rows[9]*g.y + rows[10]*g.z + rows[11];
 				printf("d3d12 shadow probe: ground %.2f %.2f %.2f -> "
 				       "u %.4f v %.4f d %.4f\n", g.x, g.y, g.z, u, v, d);
+				shadowProbeCentre[0] = g.x;
+				shadowProbeCentre[1] = g.y;
+				shadowProbeCentre[2] = g.z;
+				shadowProbeHave = 1;
 			}
 		}
 	}
@@ -3143,6 +3152,62 @@ shadowDump(void)
 			        buckets[0], buckets[1], buckets[2], buckets[3], buckets[4],
 			        buckets[5], buckets[6], buckets[7], buckets[8], buckets[9],
 			        nan);
+
+			// The compare itself, on a grid across the open road, printed in
+			// the same units the shader uses: the receiver's depth from the
+			// rows, the depth the map holds at the texel it samples, the bias
+			// in metres that was taken off, and the factor the pair produces.
+			// One of the three outcomes names the cause: the two depths on
+			// different scales (the clip-space mapping), the map holding
+			// something nearer than the road (the depth pass writing the wrong
+			// geometry or the clear value), or the bias eating the difference
+			// (a texel size published an order of magnitude too large).
+			if(shadowProbeHave){
+				const float *r = shadowRowsSrc;
+				float spanX = sqrtf(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
+				float spanY = sqrtf(r[4]*r[4] + r[5]*r[5] + r[6]*r[6]);
+				float depth = 1.0f / sqrtf(r[8]*r[8] + r[9]*r[9] +
+				                           r[10]*r[10]);
+				float at[3] = { r[8]*depth, r[9]*depth, r[10]*depth };
+				float texelWorld = (1.0f/spanX)/(float)res;
+				float boxWidth = 1.0f/spanX;
+				float cosSun = -at[2];
+				if(cosSun < 0.0f) cosSun = 0.0f;
+				if(cosSun > 1.0f) cosSun = 1.0f;
+				float slope = texelWorld/(cosSun > 0.1f ? cosSun : 0.1f);
+				if(slope > 2.0f*texelWorld) slope = 2.0f*texelWorld;
+				float biasMetres = 0.02f + slope;
+				(void)boxWidth;
+				fprintf(f, "shadow probe grid: depth scale %.1f m, texel %.4f m, "
+				        "N.L %.3f, bias %.4f m (%.6f d)\n",
+				        depth, texelWorld, cosSun, biasMetres,
+				        biasMetres/depth);
+				for(int32 gy = 0; gy < 6; gy++){
+					for(int32 gx = 0; gx < 8; gx++){
+						float px = shadowProbeCentre[0] + (gx-3.5f)*4.0f;
+						float py = shadowProbeCentre[1] + (gy-2.5f)*4.0f;
+						float pz = shadowProbeCentre[2];
+						float u = r[0]*px + r[1]*py + r[2]*pz + r[3];
+						float v = r[4]*px + r[5]*py + r[6]*pz + r[7];
+						float d = r[8]*px + r[9]*py + r[10]*pz + r[11];
+						int32 tx = (int32)(u*(float)res);
+						int32 ty = (int32)(v*(float)res);
+						if(u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f ||
+						   tx < 0 || tx >= res || ty < 0 || ty >= res){
+							fprintf(f, "  grid %d %d: outside the map\n", gx, gy);
+							continue;
+						}
+						float stored = pixels[ty*res + tx];
+						float factor = (d - biasMetres/depth) > stored ?
+						               0.0f : 1.0f;
+						fprintf(f, "  grid %d %d: %7.2f %7.2f %7.2f  "
+						        "u %.4f v %.4f  d_recv %.5f  d_map %.5f  "
+						        "gap %.5f  factor %.0f\n",
+						        gx, gy, px, py, pz, u, v, d, stored,
+						        d - stored, factor);
+					}
+				}
+			}
 			readback->Unmap(0, nil);
 		}
 		fclose(f);
