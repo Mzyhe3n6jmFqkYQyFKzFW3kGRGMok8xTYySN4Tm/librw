@@ -717,6 +717,7 @@ createSwapchain(void)
 		return 0;
 	vk.depthSnapExtent = extent;
 	vk.depthSnapLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	vk.depthSnapReady = 0;
 
 	// The per-image semaphores are tied to the images, not to the in-flight
 	// slots, and the count can change when the swap chain is recreated.
@@ -878,6 +879,11 @@ beginFrameFor(void)
 	}
 
 	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	// The previous frame's depth becomes this frame's AO input before anything
+	// is drawn: a copy after the world would write an image the same submission
+	// has already read, which is the hazard that made the snapshot invalid.
+	captureDepthSnapshot();
 
 	vk.haveClearColour = false;
 	vk.clearDepth = false;
@@ -1080,6 +1086,8 @@ ensurePassOpen(void)
 	vkCmdSetScissor(vk.cmd[vk.frame], 0, 1, &sc);
 
 	vk.passOpen = true;
+	if(pass == vk.renderPass || pass == vk.loadPass)
+		vk.depthValid[vk.imageIndex] = 1;
 	vk.passTarget = vk.target;
 	vk.passFramebuffer = framebuffer;
 	vk.passRenderPass = pass;
@@ -1162,7 +1170,7 @@ void
 captureDepthSnapshot(void)
 {
 	if(!vk.real || !vk.frameOpen || vk.imageIndex >= vk.imageCount ||
-	   vk.depthSnap == VK_NULL_HANDLE)
+	   vk.depthSnap == VK_NULL_HANDLE || !vk.depthValid[vk.imageIndex])
 		return;
 	// The pass has to end: the depth is its attachment while it is open.
 	closePass();
@@ -1186,9 +1194,12 @@ captureDepthSnapshot(void)
 	b.oldLayout = vk.depthSnapLayout;
 	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 	b.image = vk.depthSnap;
-	b.srcAccessMask = 0;
+	// The objects of this frame sampled the snapshot earlier in this same
+	// command buffer, so the copy writes an image that is still being read:
+	// that read is the dependency, not the top of the pipe.
+	b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
 	b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
 	VkImageCopy copy;
 	memset(&copy, 0, sizeof(copy));
@@ -1220,12 +1231,17 @@ captureDepthSnapshot(void)
 	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 	                     0, 0, nil, 0, nil, 1, &b);
 	vk.depthSnapLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	vk.depthSnapReady = 1;
 }
 
 VkHandle
 depthSnapshotView(void)
 {
-	if(vk.depthSnapView == VK_NULL_HANDLE)
+	// Nothing has been copied into it yet, so it is not a frame's depth: the
+	// shaded pass binds its 1x1 far-depth instead, and the AO is inert until a
+	// capture has run. Sampling an image still in UNDEFINED was the validation
+	// error this answers.
+	if(vk.depthSnapView == VK_NULL_HANDLE || !vk.depthSnapReady)
 		return VK_NULL_HANDLE;
 	return (VkHandle)vk.depthSnapView;
 }

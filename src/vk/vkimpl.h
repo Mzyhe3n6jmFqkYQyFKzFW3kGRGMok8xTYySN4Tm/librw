@@ -143,6 +143,10 @@ struct DeviceState
 	VkImageView depthSnapView;
 	VkExtent2D depthSnapExtent;
 	VkImageLayout depthSnapLayout;
+	// Which swap images have had a depth pass yet: the snapshot can only copy a
+	// depth that exists.
+	bool32 depthValid[MAX_SWAPCHAIN_IMAGES];
+	bool32 depthSnapReady;
 
 	VkCommandPool pool;
 	VkCommandBuffer cmd[NUM_BUFFERS];
