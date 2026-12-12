@@ -384,6 +384,18 @@ destroySwapchain(void)
 		vkDestroyRenderPass(vk.dev, vk.offscreenPass, nil);
 		vk.offscreenPass = VK_NULL_HANDLE;
 	}
+	if(vk.depthSnapView){
+		vkDestroyImageView(vk.dev, vk.depthSnapView, nil);
+		vk.depthSnapView = VK_NULL_HANDLE;
+	}
+	if(vk.depthSnap){
+		vkDestroyImage(vk.dev, vk.depthSnap, nil);
+		vk.depthSnap = VK_NULL_HANDLE;
+	}
+	if(vk.depthSnapMemory){
+		vkFreeMemory(vk.dev, vk.depthSnapMemory, nil);
+		vk.depthSnapMemory = VK_NULL_HANDLE;
+	}
 	if(vk.swapchain){
 		vkDestroySwapchainKHR(vk.dev, vk.swapchain, nil);
 		vk.swapchain = VK_NULL_HANDLE;
@@ -657,7 +669,8 @@ createSwapchain(void)
 		vk.depthFormat = depth;
 		if(!createImage(extent.width, extent.height, vk.depthFormat, 1,
 		                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|
-		                VK_IMAGE_USAGE_SAMPLED_BIT,
+		                VK_IMAGE_USAGE_SAMPLED_BIT|
+		                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
 		                &vk.depth[i], &vk.depthMemory[i]))
 			return 0;
 		vk.depthViews[i] = createView(vk.depth[i], vk.depthFormat, 1,
@@ -691,6 +704,19 @@ createSwapchain(void)
 			return 0;
 		}
 	}
+
+	// The AO snapshot: same size as the window's depth, one copy behind.
+	if(!createImage(extent.width, extent.height, vk.depthFormat, 1,
+	                VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
+	                &vk.depthSnap, &vk.depthSnapMemory))
+		return 0;
+	vk.depthSnapView = createView(vk.depthSnap, vk.depthFormat, 1,
+	                              VK_IMAGE_VIEW_TYPE_2D,
+	                              (VkImageAspectFlags)aspectFor(vk.depthFormat));
+	if(vk.depthSnapView == VK_NULL_HANDLE)
+		return 0;
+	vk.depthSnapExtent = extent;
+	vk.depthSnapLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
 	// The per-image semaphores are tied to the images, not to the in-flight
 	// slots, and the count can change when the swap chain is recreated.
@@ -1130,6 +1156,78 @@ endWindowDepthRead(void)
 	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 	                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
 	                     0, 0, nil, 0, nil, 1, &b);
+}
+
+void
+captureDepthSnapshot(void)
+{
+	if(!vk.real || !vk.frameOpen || vk.imageIndex >= vk.imageCount ||
+	   vk.depthSnap == VK_NULL_HANDLE)
+		return;
+	// The pass has to end: the depth is its attachment while it is open.
+	closePass();
+	VkCommandBuffer cmd = vk.cmd[vk.frame];
+	// to TRANSFER_SRC / TRANSFER_DST
+	VkImageMemoryBarrier b;
+	memset(&b, 0, sizeof(b));
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = vk.depth[vk.imageIndex];
+	b.subresourceRange.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	b.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	b.oldLayout = vk.depthSnapLayout;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b.image = vk.depthSnap;
+	b.srcAccessMask = 0;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	VkImageCopy copy;
+	memset(&copy, 0, sizeof(copy));
+	copy.srcSubresource.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+	copy.srcSubresource.layerCount = 1;
+	copy.dstSubresource = copy.srcSubresource;
+	copy.extent.width = vk.depthSnapExtent.width;
+	copy.extent.height = vk.depthSnapExtent.height;
+	copy.extent.depth = 1;
+	vkCmdCopyImage(cmd, vk.depth[vk.imageIndex],
+	               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vk.depthSnap,
+	               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+	// back: the window depth to an attachment, the snapshot to a sampled image
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	b.image = vk.depth[vk.imageIndex];
+	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|
+	                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+	                     0, 0, nil, 0, nil, 1, &b);
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.image = vk.depthSnap;
+	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	                     0, 0, nil, 0, nil, 1, &b);
+	vk.depthSnapLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+VkHandle
+depthSnapshotView(void)
+{
+	if(vk.depthSnapView == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	return (VkHandle)vk.depthSnapView;
 }
 
 VkHandle

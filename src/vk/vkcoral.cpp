@@ -64,6 +64,7 @@ static Raster *textures[OBJTEX_COUNT];
 // wrote. Nil until CoralShadow has rendered one, and the shader's strength is
 // zero until it says it has.
 static Raster *shadowMapRaster;
+static VkImageView depthMapView;
 
 // The atomic being drawn: its transform and its world matrix, cbuffer b0.
 struct CoralObject
@@ -333,6 +334,9 @@ viewOf(Raster *raster)
 static VkDescriptorSet
 coralTextureSet(void)
 {
+	// The snapshot moves with the swap chain, so its view is read here, before
+	// the descriptor that names it is written.
+	depthMapView = (VkImageView)depthSnapshotView();
 	VkDescriptorSetAllocateInfo info;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -343,8 +347,8 @@ coralTextureSet(void)
 	if(vkAllocateDescriptorSets(vk.dev, &info, &set) != VK_SUCCESS)
 		return VK_NULL_HANDLE;
 
-	VkDescriptorImageInfo images[7];
-	VkWriteDescriptorSet writes[7];
+	VkDescriptorImageInfo images[8];
+	VkWriteDescriptorSet writes[8];
 	memset(images, 0, sizeof(images));
 	memset(writes, 0, sizeof(writes));
 	for(int i = 0; i < 6; i++){
@@ -371,7 +375,13 @@ coralTextureSet(void)
 	writes[6] = writes[0];
 	writes[6].dstBinding = 6;
 	writes[6].pImageInfo = &images[6];
-	vkUpdateDescriptorSets(vk.dev, 7, writes, 0, nil);
+	// Binding 7: the previous frame's window depth, Coral's ambient occlusion.
+	images[7].imageView = depthMapView ? depthMapView : dummyDepthView;
+	images[7].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	writes[7] = writes[0];
+	writes[7].dstBinding = 7;
+	writes[7].pImageInfo = &images[7];
+	vkUpdateDescriptorSets(vk.dev, 8, writes, 0, nil);
 	return set;
 }
 
@@ -588,15 +598,15 @@ coralOpen(void)
 		return;
 
 	// Set 1: the six material maps and the sun map.
-	VkDescriptorSetLayoutBinding texBindings[7];
+	VkDescriptorSetLayoutBinding texBindings[8];
 	memset(texBindings, 0, sizeof(texBindings));
-	for(uint32 i = 0; i < 7; i++){
+	for(uint32 i = 0; i < 8; i++){
 		texBindings[i].binding = i;
 		texBindings[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 		texBindings[i].descriptorCount = 1;
 		texBindings[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	}
-	layoutInfo.bindingCount = 7;
+	layoutInfo.bindingCount = 8;
 	layoutInfo.pBindings = texBindings;
 	if(vkCreateDescriptorSetLayout(vk.dev, &layoutInfo, nil,
 	                               &coralSetLayouts[DESC_SET_TEXTURES]) != VK_SUCCESS)

@@ -376,6 +376,10 @@ void coralClose(void);
 // depth pass wrote. Nil means the map is off and the shader reads a 1.0 depth.
 void objSetShadowMap(Raster *cameraTexture);
 
+// The window depth snapshot Coral AO reads: copied after the world and before
+// the 2D, because the object draws inside the pass whose depth is an attachment.
+void captureDepthSnapshot(void);
+
 void objSetFrameLighting(const ObjFrameLighting *lighting);
 void objSetMaterial(const ObjMaterial *material);
 void objSetTexture(int32 slot, Raster *raster);

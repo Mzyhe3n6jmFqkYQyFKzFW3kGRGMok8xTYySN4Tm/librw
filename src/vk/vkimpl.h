@@ -135,6 +135,15 @@ struct DeviceState
 	VkExtent2D passExtent;
 	Raster *passRaster;
 
+	// The previous frame's window depth, for Coral's AO: the object draws inside
+	// the pass whose depth is an attachment, so the depth it reads is a copy
+	// taken after the world and before the HUD.
+	VkImage depthSnap;
+	VkDeviceMemory depthSnapMemory;
+	VkImageView depthSnapView;
+	VkExtent2D depthSnapExtent;
+	VkImageLayout depthSnapLayout;
+
 	VkCommandPool pool;
 	VkCommandBuffer cmd[NUM_BUFFERS];
 	VkFence inFlight[NUM_BUFFERS];
@@ -262,6 +271,11 @@ void closePass(void);
 bool32 beginWindowDepthRead(void);
 void endWindowDepthRead(void);
 VkHandle windowDepthView(void);
+// Copies the window's depth into the snapshot the shaded pass samples. Called
+// after the world, before the 2D: the HUD writes near depth and would occlude
+// everything it covers.
+void captureDepthSnapshot(void);
+VkHandle depthSnapshotView(void);
 
 // Copies the image that was rendered into tightly packed BGRA rows (top-down),
 // submitting first. This is what a camera raster lock reads.

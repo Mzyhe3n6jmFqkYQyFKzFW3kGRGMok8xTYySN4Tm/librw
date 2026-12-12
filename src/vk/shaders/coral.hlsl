@@ -64,6 +64,10 @@ Texture2D tex3 : register(t3, space1);
 Texture2D tex4 : register(t4, space1);
 Texture2D tex5 : register(t5, space1);
 Texture2D<float> shadowMap : register(t6, space1);
+// The previous frame's window depth, for Coral's ambient occlusion
+// (Vulkan only: the object draws inside the pass whose depth is an
+// attachment, so it reads a copy taken after the world and before the HUD).
+Texture2D<float> depthMap : register(t7, space1);
 SamplerState samp0 : register(s0, space2);
 SamplerState sampPoint : register(s1, space2);
 
@@ -161,9 +165,46 @@ float3 AmbientLight(float3 n)
 // CoralAO's sky visibility would go here; it is off in this phase, so the
 // ambient is the bands and the material's own occlusion channel. The strength
 // being zero is what makes the ground truth on both backends the same frame.
-float SkyVisibility(float2 uv)
+// Coral's ambient occlusion, Vulkan side: twelve taps on a disc in the previous
+// frame's depth, each one a tap that is nearer than this pixel by more than the
+// pixel's own depth gradient. The result multiplies the ambient band only -
+// never the sun - which is what keeps a ceiling lit under a bright sky.
+//
+// The disc is in pixels rather than metres because the snapshot is a window
+// depth: a 20-pixel radius is about a metre and a half at the distances the
+// camera sees, and it shrinks with the frame's own resolution rather than with
+// a constant that would only be right at one distance.
+float SkyVisibility(float2 px)
 {
-	return 1.0;
+	float strength = occlusion.x;
+	if(strength <= 0.0)
+		return 1.0;
+	uint w, h;
+	depthMap.GetDimensions(w, h);
+	if(w == 0 || h == 0)
+		return 1.0;
+	float2 uv = px / float2((float)w, (float)h);
+	float d0 = depthMap.SampleLevel(sampPoint, uv, 0);
+	if(d0 <= 0.0 || d0 >= 1.0)
+		return 1.0;
+	// One tap nearer than this pixel's own depth by more than the neighbour
+	// gradient: the gradient is what stops a flat wall from occluding itself.
+	float bias = max(fwidth(d0)*2.0, 2.0e-5);
+	static const float2 disc[12] = {
+		float2( 1.000,  0.000), float2( 0.500,  0.866),
+		float2(-0.500,  0.866), float2(-1.000,  0.000),
+		float2(-0.500, -0.866), float2( 0.500, -0.866),
+		float2( 0.309,  0.191), float2(-0.309,  0.191),
+		float2(-0.191, -0.309), float2( 0.191, -0.309),
+		float2( 0.191,  0.309), float2(-0.191,  0.309)
+	};
+	float2 texel = float2(20.0, 20.0) / float2((float)w, (float)h);
+	float blocked = 0.0;
+	for(int i = 0; i < 12; i++){
+		float dn = depthMap.SampleLevel(sampPoint, uv + disc[i]*texel, 0);
+		blocked += dn > 0.0 && dn < d0 - bias ? 1.0 : 0.0;
+	}
+	return saturate(1.0 - strength*(blocked/12.0));
 }
 
 float2 EnvBRDF(float NoV, float rough)
