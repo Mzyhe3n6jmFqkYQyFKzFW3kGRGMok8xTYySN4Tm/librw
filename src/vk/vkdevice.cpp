@@ -353,6 +353,9 @@ destroySwapchain(void)
 		if(vk.framebuffers[i])
 			vkDestroyFramebuffer(vk.dev, vk.framebuffers[i], nil);
 		vk.framebuffers[i] = VK_NULL_HANDLE;
+		if(vk.loadFramebuffers[i])
+			vkDestroyFramebuffer(vk.dev, vk.loadFramebuffers[i], nil);
+		vk.loadFramebuffers[i] = VK_NULL_HANDLE;
 		if(vk.depthViews[i])
 			vkDestroyImageView(vk.dev, vk.depthViews[i], nil);
 		vk.depthViews[i] = VK_NULL_HANDLE;
@@ -372,6 +375,14 @@ destroySwapchain(void)
 	if(vk.renderPass){
 		vkDestroyRenderPass(vk.dev, vk.renderPass, nil);
 		vk.renderPass = VK_NULL_HANDLE;
+	}
+	if(vk.loadPass){
+		vkDestroyRenderPass(vk.dev, vk.loadPass, nil);
+		vk.loadPass = VK_NULL_HANDLE;
+	}
+	if(vk.offscreenPass){
+		vkDestroyRenderPass(vk.dev, vk.offscreenPass, nil);
+		vk.offscreenPass = VK_NULL_HANDLE;
 	}
 	if(vk.swapchain){
 		vkDestroySwapchainKHR(vk.dev, vk.swapchain, nil);
@@ -436,30 +447,50 @@ pickPresentMode(void)
 	return chosen;
 }
 
+// The three passes. They differ only in what they do to the attachments at the
+// edges, so they are made from one description:
+//
+//   clear      the window's first pass of a frame: both attachments cleared
+//   load       the window reopened after a reflection: both attachments kept
+//   offscreen  a camera texture's pass: cleared, colour out sampleable
+//
+// All three carry the same colour and depth format and the same subpass, which
+// is what makes a pipeline built for one usable in the other two - the reason
+// the off-screen image has to take the swap chain's colour format at all.
 static bool32
-createRenderPass(void)
+makeRenderPass(bool32 loadWindow, bool32 offscreen, VkRenderPass *out)
 {
 	VkAttachmentDescription attachments[2];
 	memset(attachments, 0, sizeof(attachments));
 
 	attachments[0].format = vk.colourFormat;
 	attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
-	attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[0].loadOp = loadWindow ? VK_ATTACHMENT_LOAD_OP_LOAD
+	                                   : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 	attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	// The layout present expects. Doing it here is the whole reason a clear and
-	// a present cost no separate barrier.
-	attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	attachments[0].finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	// PRESENT_SRC_KHR is what present expects, but it cannot be an attachment's
+	// initial layout in a pass that is reopened: an off-screen camera closes the
+	// window's pass and opens it again after the reflection. So the window's
+	// passes end in the colour-attachment layout and present records the one
+	// barrier to PRESENT_SRC_KHR at the end of the frame.
+	attachments[0].initialLayout = loadWindow ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+	                                          : VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[0].finalLayout = offscreen ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+	                                       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
 	attachments[1].format = vk.depthFormat;
 	attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
-	attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[1].loadOp = loadWindow ? VK_ATTACHMENT_LOAD_OP_LOAD
+	                                   : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+	attachments[1].stencilLoadOp = loadWindow ? VK_ATTACHMENT_LOAD_OP_LOAD
+	                                          : VK_ATTACHMENT_LOAD_OP_CLEAR;
 	attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-	attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	attachments[1].initialLayout = loadWindow
+		? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+		: VK_IMAGE_LAYOUT_UNDEFINED;
 	attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
 	VkAttachmentReference colourRef;
@@ -480,20 +511,27 @@ createRenderPass(void)
 	memset(deps, 0, sizeof(deps));
 	deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
 	deps[0].dstSubpass = 0;
+	// The opening dependency reads a fragment stage too, so that an image that
+	// was sampled after an earlier pass is fully handed over.
 	deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
-	                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+	                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|
+	                       VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 	deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|
 	                       VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
 	deps[0].srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
 	deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|
 	                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|
 	                        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	// The closing dependency hands the colour to the fragment stage rather than
+	// to the bottom of the pipe: the reflection is sampled by the very next
+	// draw in this command buffer. For the window's passes the fragment stage
+	// simply never reads it, and the cost of saying so is nothing.
 	deps[1].srcSubpass = 0;
 	deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
 	deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-	deps[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+	deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 	deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-	deps[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+	deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
 	VkRenderPassCreateInfo info;
 	memset(&info, 0, sizeof(info));
@@ -505,10 +543,27 @@ createRenderPass(void)
 	info.dependencyCount = 2;
 	info.pDependencies = deps;
 
-	if(vkCreateRenderPass(vk.dev, &info, nil, &vk.renderPass) != VK_SUCCESS){
-		logLine("vkCreateRenderPass failed\n");
+	if(vkCreateRenderPass(vk.dev, &info, nil, out) != VK_SUCCESS){
+		logLine("vkCreateRenderPass failed (%s)\n",
+		        offscreen ? "offscreen" : loadWindow ? "reopen" : "window");
+		*out = VK_NULL_HANDLE;
 		return 0;
 	}
+	return 1;
+}
+
+static bool32
+createRenderPasses(void)
+{
+	if(!makeRenderPass(0, 0, &vk.renderPass))
+		return 0;
+	if(!makeRenderPass(1, 0, &vk.loadPass))
+		return 0;
+	if(!makeRenderPass(0, 1, &vk.offscreenPass))
+		return 0;
+	// Every camera texture's framebuffer was made for the pass objects above;
+	// they are rebuilt the next time one is used.
+	vk.passGeneration++;
 	return 1;
 }
 
@@ -610,7 +665,7 @@ createSwapchain(void)
 			return 0;
 	}
 
-	if(!createRenderPass())
+	if(!createRenderPasses())
 		return 0;
 
 	for(uint32 i = 0; i < vk.imageCount; i++){
@@ -626,6 +681,12 @@ createSwapchain(void)
 		fb.layers = 1;
 		if(vkCreateFramebuffer(vk.dev, &fb, nil, &vk.framebuffers[i]) != VK_SUCCESS){
 			logLine("vkCreateFramebuffer %u failed\n", i);
+			return 0;
+		}
+		// The same attachments, reopened over what the first pass wrote.
+		fb.renderPass = vk.loadPass;
+		if(vkCreateFramebuffer(vk.dev, &fb, nil, &vk.loadFramebuffers[i]) != VK_SUCCESS){
+			logLine("vkCreateFramebuffer %u (reopen) failed\n", i);
 			return 0;
 		}
 	}
@@ -798,6 +859,21 @@ beginFrameFor(void)
 	vk.recorded = false;
 	vk.submitted = false;
 
+	// A new image: its first pass of the frame clears it, and the camera the
+	// engine begins first decides where that pass draws.
+	vk.windowOpened = false;
+	vk.target = DeviceState::TARGET_WINDOW;
+	vk.targetRaster = nil;
+	vk.passTarget = DeviceState::TARGET_WINDOW;
+	vk.passRaster = nil;
+	vk.passFramebuffer = VK_NULL_HANDLE;
+	vk.passRenderPass = VK_NULL_HANDLE;
+	vk.passExtent = vk.extent;
+	vk.textureSetsThisFrame = 0;
+	vk.textureSetFailures = 0;
+	vk.vertexRingResets = 0;
+	vk.constRingResets = 0;
+
 	im2dNewFrame();
 }
 
@@ -812,11 +888,124 @@ beginFrame(void)
 	vk.frameStart = c;
 }
 
+// A camera texture's framebuffer and depth attachment, made on first use and
+// rebuilt when the render passes have been rebuilt under it. Vulkan's
+// compatibility rule is what lets the object and 2D pipelines, built for the
+// window's pass, draw into this one: same attachment formats, same subpass.
+static bool32
+ensureOffscreenTarget(Raster *raster)
+{
+	RasterExt *ext = getRasterExt(raster);
+	if(ext == nil || ext->view == VK_NULL_HANDLE || ext->width <= 0 || ext->height <= 0)
+		return 0;
+	if(ext->framebuffer && ext->passGeneration == vk.passGeneration)
+		return 1;
+
+	// The old framebuffer may be in a submitted frame.
+	if(vk.real)
+		vkDeviceWaitIdle(vk.dev);
+	if(ext->framebuffer){
+		vkDestroyFramebuffer(vk.dev, (VkFramebuffer)ext->framebuffer, nil);
+		ext->framebuffer = VK_NULL_HANDLE;
+	}
+	if(ext->depthView){
+		vkDestroyImageView(vk.dev, (VkImageView)ext->depthView, nil);
+		ext->depthView = VK_NULL_HANDLE;
+	}
+	if(ext->depthImage){
+		vkDestroyImage(vk.dev, (VkImage)ext->depthImage, nil);
+		ext->depthImage = VK_NULL_HANDLE;
+	}
+	if(ext->depthMemory){
+		vkFreeMemory(vk.dev, (VkDeviceMemory)ext->depthMemory, nil);
+		ext->depthMemory = VK_NULL_HANDLE;
+	}
+
+	if(!createImage((uint32)ext->width, (uint32)ext->height, vk.depthFormat, 1,
+	                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+	                (VkImage*)&ext->depthImage, (VkDeviceMemory*)&ext->depthMemory))
+		return 0;
+	ext->depthView = (VkHandle)createView((VkImage)ext->depthImage, vk.depthFormat, 1,
+	                                      VK_IMAGE_VIEW_TYPE_2D,
+	                                      (VkImageAspectFlags)aspectFor(vk.depthFormat));
+	if(ext->depthView == VK_NULL_HANDLE)
+		return 0;
+
+	VkImageView attachments[2] = { (VkImageView)ext->view, (VkImageView)ext->depthView };
+	VkFramebufferCreateInfo fb;
+	memset(&fb, 0, sizeof(fb));
+	fb.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+	fb.renderPass = vk.offscreenPass;
+	fb.attachmentCount = 2;
+	fb.pAttachments = attachments;
+	fb.width = (uint32)ext->width;
+	fb.height = (uint32)ext->height;
+	fb.layers = 1;
+	if(vkCreateFramebuffer(vk.dev, &fb, nil, (VkFramebuffer*)&ext->framebuffer) != VK_SUCCESS){
+		logLine("a camera texture %dx%d has no framebuffer\n", ext->width, ext->height);
+		ext->framebuffer = VK_NULL_HANDLE;
+		return 0;
+	}
+	ext->passGeneration = vk.passGeneration;
+	// A fresh image is in UNDEFINED; the pass's first use transitions it.
+	ext->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	return 1;
+}
+
+// Point the next pass at a camera's target. A change of target closes the open
+// pass first, which is what hands the window's image back to the frame: the
+// reflection camera's pass must never be left open while the window draws, and
+// the window's pass must never be re-entered with the reflection's framebuffer.
+static void
+selectTarget(Camera *cam)
+{
+	Raster *fb = cam ? cam->frameBuffer : nil;
+	bool32 offscreen = fb != nil && fb->type == Raster::CAMERATEXTURE &&
+	                   getRasterExt(fb) != nil &&
+	                   getRasterExt(fb)->image != VK_NULL_HANDLE;
+	int32 kind = offscreen ? DeviceState::TARGET_OFFSCREEN
+	                       : DeviceState::TARGET_WINDOW;
+	if(vk.passOpen && (vk.passTarget != kind ||
+	                   (offscreen && vk.passRaster != fb)))
+		closePass();
+	vk.target = kind;
+	vk.targetRaster = offscreen ? fb : nil;
+}
+
+// Which camera the device is drawing for, from the engine's point of view.
+// beginUpdate and clearCamera both call this; showRaster asserts that the
+// window's camera is the one left selected when the frame is presented.
 void
 ensurePassOpen(void)
 {
 	if(!vk.frameOpen || vk.passOpen)
 		return;
+
+	VkRenderPass pass;
+	VkFramebuffer framebuffer;
+	VkExtent2D extent;
+	Raster *raster = nil;
+
+	if(vk.target == DeviceState::TARGET_OFFSCREEN &&
+	   vk.targetRaster && ensureOffscreenTarget(vk.targetRaster)){
+		RasterExt *ext = getRasterExt(vk.targetRaster);
+		pass = vk.offscreenPass;
+		framebuffer = (VkFramebuffer)ext->framebuffer;
+		extent.width = (uint32)ext->width;
+		extent.height = (uint32)ext->height;
+		raster = vk.targetRaster;
+	}else{
+		// The window: cleared the first time this image is drawn to, and
+		// loaded over what is already there when the reflection has closed it.
+		if(vk.target == DeviceState::TARGET_OFFSCREEN)
+			logLine("a camera texture has no framebuffer; its pass fell back to the window\n");
+		bool32 first = !vk.windowOpened;
+		pass = first ? vk.renderPass : vk.loadPass;
+		framebuffer = first ? vk.framebuffers[vk.imageIndex]
+		                    : vk.loadFramebuffers[vk.imageIndex];
+		extent = vk.extent;
+		vk.windowOpened = true;
+	}
 
 	VkClearValue clears[2];
 	memset(clears, 0, sizeof(clears));
@@ -829,14 +1018,17 @@ ensurePassOpen(void)
 	clears[1].depthStencil.depth = 1.0f;
 	clears[1].depthStencil.stencil = 0;
 
+	if(framebuffer == VK_NULL_HANDLE)
+		return;
+
 	VkRenderPassBeginInfo info;
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-	info.renderPass = vk.renderPass;
-	info.framebuffer = vk.framebuffers[vk.imageIndex];
+	info.renderPass = pass;
+	info.framebuffer = framebuffer;
 	info.renderArea.offset.x = 0;
 	info.renderArea.offset.y = 0;
-	info.renderArea.extent = vk.extent;
+	info.renderArea.extent = extent;
 	info.clearValueCount = 2;
 	info.pClearValues = clears;
 	vkCmdBeginRenderPass(vk.cmd[vk.frame], &info, VK_SUBPASS_CONTENTS_INLINE);
@@ -844,19 +1036,25 @@ ensurePassOpen(void)
 	VkViewport vp;
 	vp.x = 0.0f;
 	vp.y = 0.0f;
-	vp.width = (float)vk.extent.width;
-	vp.height = (float)vk.extent.height;
+	vp.width = (float)extent.width;
+	vp.height = (float)extent.height;
 	vp.minDepth = 0.0f;
 	vp.maxDepth = 1.0f;
 	vkCmdSetViewport(vk.cmd[vk.frame], 0, 1, &vp);
 	VkRect2D sc;
 	sc.offset.x = 0;
 	sc.offset.y = 0;
-	sc.extent = vk.extent;
+	sc.extent = extent;
 	vkCmdSetScissor(vk.cmd[vk.frame], 0, 1, &sc);
 
-	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	vk.passOpen = true;
+	vk.passTarget = vk.target;
+	vk.passFramebuffer = framebuffer;
+	vk.passRenderPass = pass;
+	vk.passExtent = extent;
+	vk.passRaster = raster;
+	if(raster == nil)
+		vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	vk.haveClearColour = false;
 	vk.clearDepth = false;
 }
@@ -868,9 +1066,18 @@ closePass(void)
 		return;
 	vkCmdEndRenderPass(vk.cmd[vk.frame]);
 	vk.passOpen = false;
-	// The pass's final layout is what present expects, so that is where the
-	// image is now - and it is what a copy out of it has to start from.
-	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+	if(vk.passTarget == DeviceState::TARGET_OFFSCREEN && vk.passRaster){
+		// The pass handed its colour out in SHADER_READ_ONLY_OPTIMAL, which is
+		// where the reflection is sampled from.
+		RasterExt *ext = getRasterExt(vk.passRaster);
+		if(ext)
+			ext->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}else{
+		// Present needs the swap chain image in PRESENT_SRC_KHR, which cannot be
+		// a reopen's initial layout: it is recorded at the end of the frame.
+		vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	}
+	vk.passRaster = nil;
 }
 
 static void
@@ -918,6 +1125,32 @@ present(uint32 flags)
 
 	closePass();
 	if(vk.frameOpen && !vk.recorded){
+		// The window's passes end in the colour-attachment layout so that a
+		// reflection can close and reopen them; present is the one place that
+		// needs PRESENT_SRC_KHR, so the barrier is recorded here, once.
+		if(vk.imageIndex < vk.imageCount &&
+		   vk.imageLayout[vk.imageIndex] != VK_IMAGE_LAYOUT_PRESENT_SRC_KHR){
+			VkImageMemoryBarrier b;
+			memset(&b, 0, sizeof(b));
+			b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			b.oldLayout = vk.imageLayout[vk.imageIndex];
+			b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+			b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			b.image = vk.images[vk.imageIndex];
+			b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			b.subresourceRange.baseMipLevel = 0;
+			b.subresourceRange.levelCount = 1;
+			b.subresourceRange.baseArrayLayer = 0;
+			b.subresourceRange.layerCount = 1;
+			b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+			b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+			vkCmdPipelineBarrier(vk.cmd[vk.frame],
+			                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+			                     0, 0, nil, 0, nil, 1, &b);
+			vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+		}
 		if(vkEndCommandBuffer(vk.cmd[vk.frame]) != VK_SUCCESS){
 			vk.frameOpen = false;
 			return;
@@ -965,12 +1198,14 @@ present(uint32 flags)
 	// anything since the start. A backend that renders the wrong thing silently
 	// is worse than one that says what it did.
 	if(framesPresented % 60 == 1){
-		logLine("frame %llu: %.2f ms, %llu draws, %llu triangles, %llu fence waits, validation %llu errors %llu warnings\n",
+		logLine("frame %llu: %.2f ms, %llu draws, %llu triangles, %llu fence waits, validation %llu errors %llu warnings, texture sets %u (failed %u), ring resets %u/%u\n",
 		        (unsigned long long)framesPresented, lastFrameMs,
 		        (unsigned long long)drawCalls, (unsigned long long)drawnTriangles,
 		        (unsigned long long)fenceWaits,
 		        (unsigned long long)validationErrors,
-		        (unsigned long long)validationWarnings);
+		        (unsigned long long)validationWarnings,
+		        vk.textureSetsThisFrame, vk.textureSetFailures,
+		        vk.vertexRingResets, vk.constRingResets);
 	}
 
 	vk.frameOpen = false;
@@ -1123,6 +1358,11 @@ beginUpdate(Camera *cam)
 	if(!vk.real || cam == nil || cam->getFrame() == nil)
 		return;
 
+	// Which target this camera draws into. A camera whose raster is a camera
+	// texture renders into that texture; anything else, the window's camera
+	// included, renders into the swap chain image.
+	selectTarget(cam);
+
 	// The view and projection matrices, derived exactly as the Direct3D 9 and
 	// Direct3D 12 backends derive them: the engine's world is right handed and
 	// the device view space left handed, so X is flipped. Keeping them
@@ -1174,11 +1414,14 @@ beginUpdate(Camera *cam)
 }
 
 static void
-endUpdate(Camera *)
+endUpdate(Camera *cam)
 {
 	recordCall(CALL_DEVICE_ENDUPDATE);
-	// The last chance to record before the frame is submitted; present does the
-	// rest. Nothing is thrown away here that present does not also close.
+	// A camera texture's picture is finished here: closing its pass hands the
+	// colour out in the read layout the next draw samples. The window's pass is
+	// left open - more of the frame follows it - and is closed at present.
+	if(cam && cam->frameBuffer && cam->frameBuffer->type == Raster::CAMERATEXTURE)
+		closePass();
 }
 
 static void
@@ -1192,6 +1435,10 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	if(!vk.frameOpen)
 		return;
 
+	// D3D9's clearCamera binds the camera's own surfaces first; this does the
+	// same. A clear for the reflection camera must not land on the window.
+	selectTarget(cam);
+
 	float c[4];
 	if(col){
 		c[0] = col->red/255.0f;
@@ -1203,9 +1450,6 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 		c[3] = 1.0f;
 	}
 
-	// A camera that renders into its own texture gets its own pass; until the
-	// shaded pass lands, the window target is the only one with a framebuffer,
-	// so a camera texture clear falls back to it rather than drawing nothing.
 	if(!vk.passOpen){
 		if(mode & Camera::CLEARIMAGE){
 			memcpy(vk.clearColour, c, sizeof(c));
@@ -1215,8 +1459,6 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 			vk.clearDepth = true;
 		// The pass is opened lazily, so that a frame which only clears and a
 		// frame which clears and draws record the same pass.
-		if(vk.haveClearColour || vk.clearDepth)
-			return;
 		return;
 	}
 
@@ -1244,7 +1486,7 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	VkClearRect rect;
 	rect.rect.offset.x = 0;
 	rect.rect.offset.y = 0;
-	rect.rect.extent = vk.extent;
+	rect.rect.extent = vk.passExtent;
 	rect.baseArrayLayer = 0;
 	rect.layerCount = 1;
 	vkCmdClearAttachments(vk.cmd[vk.frame], count, attachments, 1, &rect);
@@ -1262,6 +1504,19 @@ showRaster(Raster *raster, uint32 flags)
 	// still being drawn into has nothing to show yet.
 	if(raster != nil && raster->type != Raster::CAMERA)
 		return;
+	// What Direct3D 9 taught: a reflection camera that ends returns the frame to
+	// the window's camera, and everything drawn after it draws there. If this
+	// frame is being presented while a camera texture is still the selected
+	// target, the restore did not happen and the picture on screen would be
+	// part of the reflection, so say so instead of presenting it.
+	if(vk.target != DeviceState::TARGET_WINDOW){
+		logLine("presenting with %s selected: the window target was not restored\n",
+		        vk.target == DeviceState::TARGET_OFFSCREEN ? "a camera texture"
+		                                                   : "no target");
+		assert(vk.target == DeviceState::TARGET_WINDOW &&
+		       "camera texture left selected at present");
+		return;
+	}
 	present(flags);
 }
 

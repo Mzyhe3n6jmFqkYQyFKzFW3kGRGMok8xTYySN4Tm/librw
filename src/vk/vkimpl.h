@@ -107,8 +107,33 @@ struct DeviceState
 	VkPresentModeKHR presentMode;
 	VkExtent2D extent;
 
-	VkRenderPass renderPass;
+	VkRenderPass renderPass;	// the window opened for the first time: CLEAR
+	// A frame that renders a camera texture has to close the window's pass and
+	// reopen it afterwards, and PRESENT_SRC_KHR cannot be reopened: the reopen
+	// is a second pass whose colour/depth attachments start where the first
+	// left them. Same formats and same subpass as renderPass, so a pipeline
+	// built for one is compatible with the other.
+	VkRenderPass loadPass;
+	// A camera texture's own pass: colour out in SHADER_READ_ONLY_OPTIMAL, so
+	// the next draw can sample the reflection in the same command buffer.
+	VkRenderPass offscreenPass;
+	uint32 passGeneration;	// bumps when the passes above are rebuilt
 	VkFramebuffer framebuffers[MAX_SWAPCHAIN_IMAGES];
+	VkFramebuffer loadFramebuffers[MAX_SWAPCHAIN_IMAGES];
+
+	// Where the next pass draws. A camera whose raster is a camera texture
+	// renders off-screen; every other camera, including the window's, renders
+	// into the swap chain image.
+	enum { TARGET_WINDOW, TARGET_OFFSCREEN };
+	int32 target;
+	Raster *targetRaster;	// the camera texture, when target is off-screen
+	bool32 windowOpened;	// this swap image has had its clear this frame
+	// The pass that is actually open.
+	int32 passTarget;
+	VkFramebuffer passFramebuffer;
+	VkRenderPass passRenderPass;
+	VkExtent2D passExtent;
+	Raster *passRaster;
 
 	VkCommandPool pool;
 	VkCommandBuffer cmd[NUM_BUFFERS];
@@ -162,6 +187,16 @@ struct DeviceState
 	Ring constRing;
 
 	uint64 objDrawCalls;
+
+	// Per-frame resource pressure, reset by beginFrame and printed with the
+	// frame counter. Two intermittent defects - a ped's animation dropping out
+	// and the radar's tiles vanishing - are consistent with a frame that ran out
+	// of something late in its draw list, so the numbers that would say so are
+	// kept rather than guessed at.
+	uint32 textureSetsThisFrame;
+	uint32 textureSetFailures;
+	uint32 vertexRingResets;
+	uint32 constRingResets;
 
 	LARGE_INTEGER frameStart;
 };
@@ -259,14 +294,16 @@ void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 num
 void im3dEnd(void);
 
 // Which object program a pipeline draws with: the flat one Im3D uses, the
-// engine's lit one, and the material effect's environment map. They differ by
-// program only - the vertex layout, the descriptor sets and the state cache are
-// the same - which is why one cache key serves all three.
+// engine's lit one, the material effect's environment map, and Neo's rendered
+// reflection. They differ by program only - the vertex layout, the descriptor
+// sets and the state cache are the same - which is why one cache key serves all
+// four.
 enum ObjProgram
 {
 	PROGRAM_OBJ = 0,
 	PROGRAM_STOCK,
 	PROGRAM_MATFX,
+	PROGRAM_NEO,
 	NUM_OBJ_PROGRAMS
 };
 
@@ -297,6 +334,25 @@ VkBlendFactor blendFactor(uint32 rw);
 // opens and read here when a pipeline for PROGRAM_MATFX is built. Either may be
 // nil, which means the effect has no program yet.
 void matfxProgram(VkShaderModule *vs, VkShaderModule *ps);
+
+// The Neo vehicle program's shader modules, created with the object pass. The
+// program samples a camera texture the game renders each frame; the raster it
+// samples is set by the game (`rw::vulkan::setNeoReflection`) and may be nil,
+// in which case the reflection is multiplied away.
+void neoProgram(VkShaderModule *vs, VkShaderModule *ps);
+
+// The second dynamic block for the Neo program: the camera position and the
+// three numbers of the reflection's Fresnel and highlight.
+struct NeoConstants
+{
+	float eyePos[4];
+	float reflProps[4];	// x fresnel, y specularity, z power, w unused
+	// The ring block is the material effect's 112 bytes; the pad keeps the copy
+	// in stockBindMesh the same size as the block it writes into.
+	float pad[20];
+};
+static_assert(sizeof(NeoConstants) == MATFX_CONSTANTS_SIZE,
+              "the Neo block must fill the material effect's ring slot");
 
 // A descriptor set for one draw's textures, written into the frame's pool. Nil
 // when the pool is exhausted. Both images are put into the read layout here if

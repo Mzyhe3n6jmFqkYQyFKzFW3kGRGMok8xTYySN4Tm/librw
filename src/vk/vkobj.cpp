@@ -39,6 +39,8 @@ namespace vulkan {
 #include "shaders/obj/obj_ps.inc"
 #include "shaders/obj/stock_vs.inc"
 #include "shaders/obj/stock_ps.inc"
+#include "shaders/obj/neo_vs.inc"
+#include "shaders/obj/neo_ps.inc"
 
 enum { MAX_IM3D_VERTICES = 10000 };
 enum { OBJ_PIPE_MAX = 96 };
@@ -74,6 +76,15 @@ static VkShaderModule objVS;
 static VkShaderModule objPS;
 static VkShaderModule stockVS;
 static VkShaderModule stockPS;
+static VkShaderModule neoVS;
+static VkShaderModule neoPS;
+
+void
+neoProgram(VkShaderModule *vs, VkShaderModule *ps)
+{
+	*vs = neoVS;
+	*ps = neoPS;
+}
 
 // The state a pipeline is built for. Vulkan 1.0 has no dynamic topology, no
 // dynamic blend and no dynamic depth state, so these six numbers *are* the
@@ -180,6 +191,10 @@ createObjectPipeline(const PipeKey *key, ObjProgram program)
 		matfxProgram(&vs, &ps);
 		vsEntry = "VSMatFX";
 		psEntry = "PSMatFX";
+	}else if(program == PROGRAM_NEO){
+		neoProgram(&vs, &ps);
+		vsEntry = "VSNeo";
+		psEntry = "PSNeo";
 	}
 	if(vs == VK_NULL_HANDLE || ps == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
@@ -665,6 +680,7 @@ ringUpload(const void *data, uint64 bytes)
 	uint64 capacity = vk.vertexRing.size / NUM_BUFFERS;
 	uint64 base = (uint64)vk.frame * capacity;
 	if(vk.vertexRing.used + bytes > capacity){
+		vk.vertexRingResets++;
 		static bool32 said;
 		if(!said){
 			said = 1;
@@ -1128,10 +1144,20 @@ objOpen(void)
 	if(vkCreateShaderModule(vk.dev, &info, nil, &stockPS) != VK_SUCCESS)
 		return 0;
 
+	info.codeSize = neo_vs_spirv_size;
+	info.pCode = neo_vs_spirv;
+	if(vkCreateShaderModule(vk.dev, &info, nil, &neoVS) != VK_SUCCESS)
+		return 0;
+	info.codeSize = neo_ps_spirv_size;
+	info.pCode = neo_ps_spirv;
+	if(vkCreateShaderModule(vk.dev, &info, nil, &neoPS) != VK_SUCCESS)
+		return 0;
+
 	for(uint32 program = 0; program < NUM_OBJ_PROGRAMS; program++)
 		numPipes[program] = 0;
 	objWarmPipelines(PROGRAM_OBJ);
 	objWarmPipelines(PROGRAM_STOCK);
+	objWarmPipelines(PROGRAM_NEO);
 	// The material effect's program belongs to vkmatfx.cpp, which may open
 	// before or after this: warm it only once its modules are there.
 	VkShaderModule matfxvs, matfxps;
@@ -1139,9 +1165,9 @@ objOpen(void)
 	if(matfxvs != VK_NULL_HANDLE && matfxps != VK_NULL_HANDLE)
 		objWarmPipelines(PROGRAM_MATFX);
 
-	logLine("object pass ready: %u pipelines (Im3D), %u (stock), %u (matfx)\n",
+	logLine("object pass ready: %u pipelines (Im3D), %u (stock), %u (matfx), %u (neo)\n",
 	        numPipes[PROGRAM_OBJ], numPipes[PROGRAM_STOCK],
-	        numPipes[PROGRAM_MATFX]);
+	        numPipes[PROGRAM_MATFX], numPipes[PROGRAM_NEO]);
 	return 1;
 }
 
@@ -1170,9 +1196,9 @@ objWarmPipelines(ObjProgram program)
 	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, program);
 	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, program);
 
-	if(program == PROGRAM_MATFX){
-		// The effect premultiplies both of its passes, so it is drawn with a
-		// source blend of one over inverse source alpha.
+	if(program == PROGRAM_MATFX || program == PROGRAM_NEO){
+		// Both premultiply their passes and are drawn with a source blend of
+		// one over inverse source alpha.
 		stateCache.srcBlend = BLENDONE;
 		pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, program);
 		pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, program);
@@ -1200,6 +1226,8 @@ objClose(void)
 	}
 	if(objVS){ vkDestroyShaderModule(vk.dev, objVS, nil); objVS = VK_NULL_HANDLE; }
 	if(objPS){ vkDestroyShaderModule(vk.dev, objPS, nil); objPS = VK_NULL_HANDLE; }
+	if(neoVS){ vkDestroyShaderModule(vk.dev, neoVS, nil); neoVS = VK_NULL_HANDLE; }
+	if(neoPS){ vkDestroyShaderModule(vk.dev, neoPS, nil); neoPS = VK_NULL_HANDLE; }
 }
 
 }

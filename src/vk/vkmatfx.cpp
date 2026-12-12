@@ -145,6 +145,14 @@ matfxRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
 	InstanceMesh *inst = header->meshes;
+	// The environment map is a 128-pixel picture and it asks for LINEAR
+	// (EnvMapTex->setFilter). The one sampler this backend binds follows the
+	// state cache, which for an untextured car panel is whatever the last mesh
+	// set - often point - so the reflection would be sampled as 128 blocks.
+	// Linear for the effect's draw is what the texture asked for; the engine's
+	// value is put back afterwards with the blend below.
+	int32 savedFilter = stateCache.textureFilter;
+	stateCache.textureFilter = Texture::LINEAR;
 	for(uint32 i = 0; i < header->numMeshes; i++, inst++){
 		Material *m = inst->material;
 		if(m == nil)
@@ -188,6 +196,7 @@ matfxRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		}else
 			drawnTriangles += inst->numIndices/3;
 	}
+	stateCache.textureFilter = savedFilter;
 }
 
 static ObjPipeline *

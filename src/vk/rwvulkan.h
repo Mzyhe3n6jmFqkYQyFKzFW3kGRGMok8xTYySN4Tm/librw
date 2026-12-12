@@ -225,6 +225,16 @@ struct RasterExt
 	int32 numLevels;
 	bool32 isTexture;	// allocated by this backend, destroyable
 	bool32 isRenderTarget;	// has a framebuffer of its own
+	// A camera texture is rendered into before it is sampled, so it owns a
+	// framebuffer and a depth attachment beside its colour image. The
+	// framebuffer is only valid for the render pass it was made from, and a
+	// swap chain rebuild replaces those: `passGeneration` is the generation it
+	// was built for, and a mismatch means it is rebuilt on next use.
+	VkHandle framebuffer;
+	VkHandle depthImage;
+	VkHandle depthView;
+	VkHandle depthMemory;
+	uint32 passGeneration;
 };
 extern int32 rasterNativeOffset;
 
@@ -290,6 +300,12 @@ void defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinsta
 void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
 void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
 ObjPipeline *makeDefaultPipeline(void);
+
+// The Neo vehicle pipe: an object pipeline that draws the engine's lit pass with
+// the reflection this frame rendered. The game (NeoPipes) owns the pipeline and
+// its lifetime, and hands it the camera texture to sample.
+ObjPipeline *makeNeoVehiclePipeline(void);
+void setNeoReflection(Raster *raster);
 
 }	// namespace vulkan
 }	// namespace rw

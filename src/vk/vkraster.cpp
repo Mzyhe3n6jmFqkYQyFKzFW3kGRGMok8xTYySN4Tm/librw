@@ -60,6 +60,24 @@ destroyNativeRaster(void *object, int32, int32)
 		// recorded frame references it is a validation error and a crash.
 		if(vk.real)
 			vkDeviceWaitIdle(vk.dev);
+		// A camera texture owns a framebuffer and a depth attachment beside its
+		// colour image; they are part of the raster's lifetime.
+		if(ext->framebuffer){
+			vkDestroyFramebuffer(vk.dev, (VkFramebuffer)ext->framebuffer, nil);
+			ext->framebuffer = VK_NULL_HANDLE;
+		}
+		if(ext->depthView){
+			vkDestroyImageView(vk.dev, (VkImageView)ext->depthView, nil);
+			ext->depthView = VK_NULL_HANDLE;
+		}
+		if(ext->depthImage){
+			vkDestroyImage(vk.dev, (VkImage)ext->depthImage, nil);
+			ext->depthImage = VK_NULL_HANDLE;
+		}
+		if(ext->depthMemory){
+			vkFreeMemory(vk.dev, (VkDeviceMemory)ext->depthMemory, nil);
+			ext->depthMemory = VK_NULL_HANDLE;
+		}
 		if(ext->view)
 			vkDestroyImageView(vk.dev, (VkImageView)ext->view, nil);
 		ext->view = VK_NULL_HANDLE;
@@ -85,6 +103,12 @@ copyNativeRaster(void *dst, void *src, int32, int32)
 	d->view = VK_NULL_HANDLE;
 	d->memory = VK_NULL_HANDLE;
 	d->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	// The framebuffer and depth attachment belong to the source raster.
+	d->framebuffer = VK_NULL_HANDLE;
+	d->depthImage = VK_NULL_HANDLE;
+	d->depthView = VK_NULL_HANDLE;
+	d->depthMemory = VK_NULL_HANDLE;
+	d->passGeneration = 0;
 	return dst;
 }
 
@@ -316,6 +340,24 @@ rasterCreate(Raster *raster)
 		if(!formatFromRaster(raster, &info)){
 			RWERROR((ERR_INVRASTER));
 			return nil;
+		}
+		// A camera texture is rendered into by a pass whose pipelines were built
+		// for the window's pass, and Vulkan allows that only when the attachment
+		// formats match. So the off-screen image takes the swap chain's colour
+		// format rather than the RGBA one a sampled texture uses: the shader
+		// still sees RGBA, because the format is what tells it the byte order.
+		// (The alternative is a pipeline per format, and every pipeline in the
+		// backend would have to be duplicated.)
+		if(raster->type == Raster::CAMERATEXTURE && vk.colourFormat != VK_FORMAT_UNDEFINED){
+			switch(vk.colourFormat){
+			case VK_FORMAT_B8G8R8A8_UNORM:
+			case VK_FORMAT_R8G8B8A8_UNORM:
+			case VK_FORMAT_B8G8R8A8_SRGB:
+			case VK_FORMAT_R8G8B8A8_SRGB:
+				info.format = vk.colourFormat;
+				info.bpp = 4;
+				break;
+			}
 		}
 		if(vk.real){
 			bool32 renderTarget = raster->type == Raster::CAMERATEXTURE;

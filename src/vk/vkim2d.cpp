@@ -53,6 +53,8 @@ struct Im2DKey
 	uint32 topology;
 	uint32 srcBlend;
 	uint32 dstBlend;
+	uint32 srcAlpha;
+	uint32 dstAlpha;
 	uint32 zTest;
 	uint32 zWrite;
 };
@@ -297,12 +299,12 @@ createPipelineFor(const Im2DKey *key)
 	blend.blendEnable = VK_TRUE;
 	blend.srcColorBlendFactor = blendFactor(key->srcBlend);
 	blend.dstColorBlendFactor = blendFactor(key->dstBlend);
-	// Alpha factors follow the colour ones, as they do on Direct3D 9 where one
-	// pair drives both unless separate alpha blending is asked for. ZERO/ONE is
-	// therefore "no colour and no alpha", which is what makes the radar's mask
-	// a depth-only draw.
-	blend.srcAlphaBlendFactor = blendFactor(key->srcBlend);
-	blend.dstAlphaBlendFactor = blendFactor(key->dstBlend);
+	// The alpha factors are in the key, not copied from the colour ones. Two
+	// draws here are composites that must not touch the destination alpha: the
+	// radar's depth-only disc (ZERO/ONE) and Neo's reflection mask multiply
+	// (ZERO/SRC_COLOR), which keeps the alpha the reflection pass cleared with.
+	blend.srcAlphaBlendFactor = blendFactor(key->srcAlpha);
+	blend.dstAlphaBlendFactor = blendFactor(key->dstAlpha);
 	blend.colorBlendOp = VK_BLEND_OP_ADD;
 	blend.alphaBlendOp = VK_BLEND_OP_ADD;
 	blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|
@@ -348,6 +350,24 @@ createPipelineFor(const Im2DKey *key)
 	return pipeline;
 }
 
+// The alpha factors a colour pair implies. Direct3D 9 drives both channels with
+// the one pair, and a colour factor used on alpha means its alpha component - so
+// ZERO/SRC_COLOR would multiply the destination alpha by the source's. The two
+// composites in this path do not want that: the radar's disc writes depth and no
+// colour, and Neo's reflection mask multiplies colour while leaving the
+// reflection's alpha alone. Both are said here, once, so the key carries them.
+static void
+alphaFactorsFor(uint32 srcBlend, uint32 dstBlend, uint32 *srcAlpha, uint32 *dstAlpha)
+{
+	if(srcBlend == BLENDZERO && (dstBlend == BLENDSRCCOLOR || dstBlend == BLENDONE)){
+		*srcAlpha = BLENDZERO;
+		*dstAlpha = BLENDONE;
+		return;
+	}
+	*srcAlpha = srcBlend;
+	*dstAlpha = dstBlend;
+}
+
 static VkPipeline
 pipelineFor(VkPrimitiveTopology topology, uint32 srcBlend, uint32 dstBlend,
             uint32 zTest, uint32 zWrite)
@@ -359,6 +379,7 @@ pipelineFor(VkPrimitiveTopology topology, uint32 srcBlend, uint32 dstBlend,
 			key.topology = i;
 	key.srcBlend = srcBlend;
 	key.dstBlend = dstBlend;
+	alphaFactorsFor(srcBlend, dstBlend, &key.srcAlpha, &key.dstAlpha);
 	key.zTest = zTest ? 1 : 0;
 	key.zWrite = zWrite ? 1 : 0;
 
@@ -366,6 +387,8 @@ pipelineFor(VkPrimitiveTopology topology, uint32 srcBlend, uint32 dstBlend,
 		if(pipeKeys[i].topology == key.topology &&
 		   pipeKeys[i].srcBlend == key.srcBlend &&
 		   pipeKeys[i].dstBlend == key.dstBlend &&
+		   pipeKeys[i].srcAlpha == key.srcAlpha &&
+		   pipeKeys[i].dstAlpha == key.dstAlpha &&
 		   pipeKeys[i].zTest == key.zTest &&
 		   pipeKeys[i].zWrite == key.zWrite)
 			return pipeCache[i];
@@ -663,6 +686,7 @@ allocConstants(uint32 size, uint8 **cpu)
 	uint64 capacity = vk.constRing.size / NUM_BUFFERS;
 	uint64 base = (uint64)vk.frame * capacity;
 	if(vk.constRing.used + bytes > capacity){
+		vk.constRingResets++;
 		static bool32 said;
 		if(!said){
 			said = 1;
@@ -773,7 +797,14 @@ samplerStateOf(void)
 	bool32 clampV = stateCache.textureAddressV == Texture::CLAMP ||
 	                stateCache.textureAddressV == Texture::BORDER;
 	bool32 wrap = !clampU || !clampV;
-	bool32 linear = stateCache.textureFilter != 0;
+	// Texture::NEAREST is 1, so "any filter set" is not "linear": a texture that
+	// asked for point sampling was magified with bilinear filtering and a
+	// 128-pixel reflection turned into a smooth blur. Only the LINEAR family is
+	// linear; NEAREST and MIPNEAREST are point.
+	int32 f = stateCache.textureFilter;
+	bool32 linear = f == Texture::LINEAR || f == Texture::MIPLINEAR ||
+	                f == Texture::LINEARMIPNEAREST ||
+	                f == Texture::LINEARMIPLINEAR;
 	return (wrap ? 2u : 0u) | (linear ? 1u : 0u);
 }
 
@@ -825,6 +856,7 @@ textureSetFor(Raster *tex, Raster *env)
 	allocInfo.pSetLayouts = &vk.setLayouts[DESC_SET_TEXTURES];
 	VkDescriptorSet set;
 	if(vkAllocateDescriptorSets(vk.dev, &allocInfo, &set) != VK_SUCCESS){
+		vk.textureSetFailures++;
 		static bool32 said;
 		if(!said){
 			said = 1;
@@ -833,6 +865,7 @@ textureSetFor(Raster *tex, Raster *env)
 		}
 		return VK_NULL_HANDLE;
 	}
+	vk.textureSetsThisFrame++;
 
 	VkDescriptorImageInfo imageInfo[2];
 	VkWriteDescriptorSet write[2];
@@ -918,6 +951,7 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	uint64 capacity = vk.vertexRing.size / NUM_BUFFERS;
 	uint64 base = (uint64)vk.frame * capacity;
 	if(vk.vertexRing.used + bytes > capacity){
+		vk.vertexRingResets++;
 		static bool32 said;
 		if(!said){
 			said = 1;
