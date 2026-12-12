@@ -386,6 +386,17 @@ struct SkyRecord
 };
 void skyDraw(const SkyRecord *sky);
 
+// --- ambient occlusion -----------------------------------------------------
+//
+// CoralAO's shape on the frame's own depth: the game publishes the settings,
+// the backend runs the two hemispheres and their blurs at half resolution and
+// composites the contact term before the HDR resolve. The sky term is read by
+// the shaded pass on the next frame, as CoralAO does on Direct3D 9.
+void aoSetParams(float strength, float radius, float skyRadius, int32 samples,
+	float skyStrength);
+// True when this frame has a sky visibility buffer for the shaded pass to read.
+bool32 aoHasSky(void);
+
 // --- Coral's HDR frame -----------------------------------------------------
 //
 // The scene is drawn into a floating point target and resolved onto the

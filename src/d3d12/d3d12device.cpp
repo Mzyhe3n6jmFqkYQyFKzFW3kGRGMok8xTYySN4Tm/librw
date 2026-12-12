@@ -62,6 +62,150 @@ static uint32 pendingReleaseCount[NUM_BUFFERS];
 
 static ID3D12InfoQueue *infoQueue;
 
+// --- video modes -----------------------------------------------------------
+//
+// The game picks its mode by walking this list (see psSelectDevice in the
+// platform layer): entry 0 is the desktop as a windowed mode, the rest are the
+// display's own modes with the exclusive flag. Direct3D 12 has no exclusive
+// mode, so a fullscreen choice is presented as a borderless window of that
+// size - but the list and the numbers it reports are the same ones Direct3D 9
+// gives, because the game sizes its window and its camera from them.
+enum { MAX_VIDEO_MODES = 128 };
+struct VideoModeEntry
+{
+	int32 width, height;
+	uint32 flags;
+};
+static VideoModeEntry videoModes[MAX_VIDEO_MODES];
+static int32 numVideoModes;
+static int32 currentVideoMode;
+
+static void
+addVideoMode(int32 width, int32 height, uint32 flags)
+{
+	if(width <= 0 || height <= 0)
+		return;
+	for(int32 i = 0; i < numVideoModes; i++)
+		if(videoModes[i].width == width &&
+		   videoModes[i].height == height &&
+		   videoModes[i].flags == flags)
+			return;	// the refresh rate is not part of a mode's identity here
+	if(numVideoModes >= MAX_VIDEO_MODES)
+		return;
+
+	// Sorted by size, keeping entry 0 (the windowed one) where it is: the game
+	// looks for "the largest mode that is not larger than what was asked for",
+	// which only means something on an ordered list.
+	int32 at = numVideoModes;
+	while(at > 1 && (videoModes[at-1].width > width ||
+	                 (videoModes[at-1].width == width &&
+	                  videoModes[at-1].height > height))){
+		videoModes[at] = videoModes[at-1];
+		at--;
+	}
+	videoModes[at].width = width;
+	videoModes[at].height = height;
+	videoModes[at].flags = flags;
+	numVideoModes++;
+}
+
+static void
+buildVideoModeList(void *window)
+{
+	numVideoModes = 0;
+	currentVideoMode = 0;
+
+	int32 desktopW = GetSystemMetrics(SM_CXSCREEN);
+	int32 desktopH = GetSystemMetrics(SM_CYSCREEN);
+
+	// The desktop, for the windowed entry: the monitor's own rectangle. The
+	// window is what "windowed" means, so its monitor is the one to ask, and
+	// this needs no DXGI output at all.
+	HMONITOR target = MonitorFromWindow(window != nil ? (HWND)window : nil,
+	                                    MONITOR_DEFAULTTOPRIMARY);
+	if(target != nil){
+		MONITORINFO info;
+		memset(&info, 0, sizeof(info));
+		info.cbSize = sizeof(info);
+		if(GetMonitorInfoA(target, &info)){
+			int32 w = info.rcMonitor.right - info.rcMonitor.left;
+			int32 h = info.rcMonitor.bottom - info.rcMonitor.top;
+			if(w > 0 && h > 0){
+				desktopW = w;
+				desktopH = h;
+			}
+		}
+	}
+
+	// A windowed frame is the desktop's size on every other backend, so the
+	// windowed entry reports it too. A pair of runs is only comparable when
+	// both halves come out the same size.
+	videoModes[0].width = desktopW;
+	videoModes[0].height = desktopH;
+	videoModes[0].flags = 0;
+	numVideoModes = 1;
+
+	// The desktop's own size is also selectable as a "fullscreen" mode. It has
+	// to be added explicitly: the display's mode list is not guaranteed to
+	// contain the resolution it is currently running at (this machine's
+	// synthetic display offers 1920x1440 and 3840x2160 but not its own
+	// 2560x1440), and a mode missing from the list is a mode the game can never
+	// ask for - it then picks the largest one that fits and sizes its window
+	// from that instead.
+	addVideoMode(desktopW, desktopH, VIDEOMODEEXCLUSIVE);
+
+	// Every output of every adapter contributes modes. On this machine the
+	// window's monitor does not expose 2560x1440 and the display the game
+	// presents on is not on the adapter the device was created from, so any
+	// per-monitor or per-adapter list silently removed the mode the game was
+	// asking for. A mode missing from the list is a mode the game can never
+	// select, and then it sizes its window from what is left.
+	for(UINT a = 0; ; a++){
+		IDXGIAdapter1 *listAdapter = nil;
+		if(d12.factory->EnumAdapters1(a, &listAdapter) != S_OK ||
+		   listAdapter == nil)
+			break;
+		for(UINT i = 0; ; i++){
+			IDXGIOutput *out = nil;
+			if(listAdapter->EnumOutputs(i, &out) != S_OK || out == nil)
+				break;
+			UINT count = 0;
+			if(SUCCEEDED(out->GetDisplayModeList(DXGI_FORMAT_B8G8R8A8_UNORM,
+			                                     0, &count, nil)) && count > 0){
+				DXGI_MODE_DESC *list = (DXGI_MODE_DESC*)malloc(
+					sizeof(DXGI_MODE_DESC)*count);
+				if(list != nil){
+					if(SUCCEEDED(out->GetDisplayModeList(
+					       DXGI_FORMAT_B8G8R8A8_UNORM, 0, &count, list)))
+						for(UINT m = 0; m < count; m++)
+							addVideoMode((int32)list[m].Width,
+							             (int32)list[m].Height,
+							             VIDEOMODEEXCLUSIVE);
+					free(list);
+				}
+			}
+			out->Release();
+		}
+		listAdapter->Release();
+	}
+
+	if(numVideoModes == 1)
+		addVideoMode(640, 480, VIDEOMODEEXCLUSIVE);	// a display with no list
+	FILE *f = fopen("d3d12-device.txt", "a");
+	if(f){
+		fprintf(f, "video modes: %d (%dx%d windowed, %d exclusive, largest %dx%d)\n",
+		        numVideoModes, videoModes[0].width, videoModes[0].height,
+		        numVideoModes - 1, videoModes[numVideoModes-1].width,
+		        videoModes[numVideoModes-1].height);
+		fprintf(f, "video mode list:");
+		for(int32 i = 0; i < numVideoModes && i < 32; i++)
+			fprintf(f, " %dx%d%s", videoModes[i].width, videoModes[i].height,
+			        videoModes[i].flags ? "" : "w");
+		fprintf(f, "\n");
+		fclose(f);
+	}
+}
+
 static double
 nowMs(void)
 {
@@ -362,7 +506,7 @@ createTargets(void)
 	depth.Height = d12.height;
 	depth.DepthOrArraySize = 1;
 	depth.MipLevels = 1;
-	depth.Format = DXGI_FORMAT_D32_FLOAT;
+	depth.Format = DXGI_FORMAT_R32_TYPELESS;
 	depth.SampleDesc.Count = 1;
 	depth.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 	depth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
@@ -387,8 +531,25 @@ createTargets(void)
 		if(FAILED(d12.dev->CreateDescriptorHeap(&dsvDesc, IID_PPV_ARGS(&d12.dsvHeap))))
 			return 0;
 	}
-	d12.dev->CreateDepthStencilView(d12.depth, nil,
+	// The resource is typeless so the depth can also be read as a texture: the
+	// AO pass needs this frame's own depth, and a depth view cannot be sampled.
+	D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc;
+	memset(&dsvDesc, 0, sizeof(dsvDesc));
+	dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+	dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+	d12.dev->CreateDepthStencilView(d12.depth, &dsvDesc,
 	                                d12.dsvHeap->GetCPUDescriptorHandleForHeapStart());
+
+	if(d12.depthSrv == 0xFFFFFFFF)
+		d12.depthSrv = allocSrvSlot();
+	D3D12_SHADER_RESOURCE_VIEW_DESC srv;
+	memset(&srv, 0, sizeof(srv));
+	srv.Format = DXGI_FORMAT_R32_FLOAT;
+	srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	srv.Texture2D.MipLevels = 1;
+	d12.dev->CreateShaderResourceView(d12.depth, &srv, srvCpu(d12.depthSrv));
+	d12.depthState = (int32)D3D12_RESOURCE_STATE_DEPTH_WRITE;
 	return 1;
 }
 
@@ -849,6 +1010,8 @@ endUpdate(Camera *)
 	// endUpdate is the last chance to speak to the open list; Present itself
 	// only presents.
 	if(d12.real && d12.frameOpen)
+		aoRun();
+	if(d12.real && d12.frameOpen)
 		hdrResolve();
 	if(d12.real && d12.frameOpen && d12.swapchainValid){
 		uint32 idx = d12.backbufferIndex;
@@ -916,6 +1079,21 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 	if(mode & (Camera::CLEARZ|Camera::CLEARSTENCIL)){
 		D3D12_CPU_DESCRIPTOR_HANDLE dsv =
 			d12.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+		// The ambient occlusion pass reads this frame's depth as a texture and
+		// hands it back, but a frame that skipped the pass must still not arrive
+		// here with the buffer in a sampled state.
+		if(d12.depth != nil &&
+		   d12.depthState != (int32)D3D12_RESOURCE_STATE_DEPTH_WRITE){
+			D3D12_RESOURCE_BARRIER b;
+			memset(&b, 0, sizeof(b));
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Transition.pResource = d12.depth;
+			b.Transition.Subresource = 0;
+			b.Transition.StateBefore = (D3D12_RESOURCE_STATES)d12.depthState;
+			b.Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+			d12.list->ResourceBarrier(1, &b);
+			d12.depthState = (int32)D3D12_RESOURCE_STATE_DEPTH_WRITE;
+		}
 		d12.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nil);
 	}
 }
@@ -1160,6 +1338,7 @@ openDevice(void *window, int32 width, int32 height)
 		printf("d3d12: no hardware adapter\n");
 		return 0;
 	}
+	buildVideoModeList(window);
 	DXGI_ADAPTER_DESC1 desc;
 	adapter->GetDesc1(&desc);
 	WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, deviceInfo.adapter,
@@ -1221,6 +1400,7 @@ openDevice(void *window, int32 width, int32 height)
 	d12.srvFree = (uint32*)malloc(sizeof(uint32)*NUM_SRV_SLOTS);
 	d12.srvNext = 0;
 	d12.srvFreeCount = 0;
+	d12.depthSrv = 0xFFFFFFFF;
 
 	if(!createSwapchain(window, width, height))
 		return 0;
@@ -1291,21 +1471,35 @@ deviceSystem(DeviceReq req, void *arg, int32 n)
 		return 1;
 
 	case DEVICEGETNUMVIDEOMODES:
-		return 1;
+		return numVideoModes > 0 ? numVideoModes : 1;
 
 	case DEVICEGETCURRENTVIDEOMODE:
-		return 0;
+		return currentVideoMode;
 
 	case DEVICESETVIDEOMODE:
-		return n == 0;
+		if(numVideoModes > 0 && (n < 0 || n >= numVideoModes))
+			return 0;
+		if(numVideoModes > 0)
+			currentVideoMode = n;
+		return 1;
 
 	case DEVICEGETVIDEOMODEINFO:
 		if(arg == nil)
 			return 0;
-		((VideoMode*)arg)->width = d12.width;
-		((VideoMode*)arg)->height = d12.height;
-		((VideoMode*)arg)->depth = 32;
-		((VideoMode*)arg)->flags = 0;	// windowed; there is no exclusive mode
+		if(numVideoModes > 0){
+			if(n < 0 || n >= numVideoModes)
+				return 0;
+			((VideoMode*)arg)->width = videoModes[n].width;
+			((VideoMode*)arg)->height = videoModes[n].height;
+			((VideoMode*)arg)->depth = 32;
+			((VideoMode*)arg)->flags = videoModes[n].flags;
+		}else{
+			// No device: the counted path still has to answer with something.
+			((VideoMode*)arg)->width = d12.width > 0 ? d12.width : 640;
+			((VideoMode*)arg)->height = d12.height > 0 ? d12.height : 480;
+			((VideoMode*)arg)->depth = 32;
+			((VideoMode*)arg)->flags = 0;
+		}
 		return 1;
 
 	case DEVICEGETMAXMULTISAMPLINGLEVELS:

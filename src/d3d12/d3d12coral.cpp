@@ -99,6 +99,7 @@ Texture2D tex3 : register(t3);
 Texture2D tex4 : register(t4);
 Texture2D tex5 : register(t5);
 Texture2D<float> shadowMap : register(t6);
+Texture2D<float> skyVisTex : register(t7);
 SamplerState samp0 : register(s0);
 SamplerState sampPoint : register(s1);
 
@@ -387,7 +388,8 @@ float4 PSMain(VSOut input) : SV_Target
 	float3 emissiveTexel = lerp(float3(1.0, 1.0, 1.0),
 	                            tex5.Sample(samp0, nuv).rgb, materialMisc.x);
 
-	float skyVis = SkyVisibility(input.pos.xy);
+	float2 screenUV = input.pos.xy*occlusion.zw;
+	float skyVis = SkyVisibility(screenUV);
 	float occlusionAmount = min(skyVis, aoPixel);
 	float3 env = AmbientLight(N)*occlusionAmount;
 
@@ -445,7 +447,7 @@ float4 PSMain(VSOut input) : SV_Target
 			              : debugView < 11.5 ? termPts
 			              : debugView < 12.5 ? lit
 			              : debugView < 13.5 ? env
-			              : debugView < 14.5 ? SkyVisibility(input.pos.xy).xxx
+			              : debugView < 14.5 ? SkyVisibility(input.pos.xy*occlusion.zw).xxx
 			              : occlusionAmount.xxx;
 			return float4(min(term, float3(1.0, 1.0, 1.0)), 1.0);
 		}
@@ -712,7 +714,7 @@ createCoralRoot(void)
 	// b0: the transform (32 dwords); b1: the frame; b2: the material; t0..t5:
 	// the six material textures as root descriptors; t6: the shadow map, a typed
 	// view of a typeless depth resource, so it needs a descriptor slot.
-	D3D12_ROOT_PARAMETER params[10];
+	D3D12_ROOT_PARAMETER params[11];
 	memset(params, 0, sizeof(params));
 
 	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -783,7 +785,7 @@ createCoralRoot(void)
 
 	D3D12_ROOT_SIGNATURE_DESC desc;
 	memset(&desc, 0, sizeof(desc));
-	desc.NumParameters = 10;
+	desc.NumParameters = 11;
 	desc.pParameters = params;
 	desc.NumStaticSamplers = 2;
 	desc.pStaticSamplers = samplers;
@@ -2217,6 +2219,625 @@ hdrDump(void)
 	list->Release();
 	alloc->Release();
 	readback->Release();
+}
+
+// --- ambient occlusion -----------------------------------------------------
+//
+// CoralAO's shape, on the depth this backend already has: the scene's own D32
+// buffer is read as a texture, the hemisphere and the two blurs run at half
+// resolution, and the contact term is composited into the frame before the HDR
+// resolve. The Direct3D 9 half renders a packed-distance prepass only because
+// it has no depth texture to read; the geometry, radius, kernel, sample count
+// and blur weight are the same, which is what makes the two deltas comparable.
+//
+// The sky term is the same hemisphere opened to AOSkyRadius and blurred over two
+// metres; the object shader multiplies its ambient band by it, never the sun.
+static const char *aoSource = R"(
+Texture2D<float> aoSrc : register(t0);
+Texture2D<float> aoSecond : register(t1);
+SamplerState aoSample : register(s0);
+SamplerState aoPoint : register(s1);
+
+cbuffer AO : register(b0)
+{
+	float4 projection;	// xy: tan(half fov), z: near, w: far
+	float4 params;		// x: radius, y: bias, z: samples, w: strength
+	float4 texel;		// xy: 1/size, zw: size
+};
+
+cbuffer AOKernel : register(b1)
+{
+	float4 kernel[32];	// tangent space, scaled by the sample's distance
+	float4 noise[16];	// the 4x4 tile the Direct3D 9 half generates
+};
+
+struct VSOut
+{
+	float4 pos : SV_Position;
+	float2 uv : TEXCOORD0;
+};
+
+VSOut VSMain(uint id : SV_VertexID)
+{
+	VSOut o;
+	float2 ndc = float2((id << 1) & 2, id & 2)*2.0 - 1.0;
+	o.pos = float4(ndc, 0.0, 1.0);
+	o.uv = float2(ndc.x*0.5 + 0.5, 0.5 - ndc.y*0.5);
+	return o;
+}
+
+float ViewDepth(float2 uv)
+{
+	float d = aoSrc.SampleLevel(aoSample, uv, 0);
+	// The projection stores z_view in [near, far]; a depth of 1 is the far plane
+	// and therefore background.
+	return projection.z*projection.w /
+	       max(projection.w - d*(projection.w - projection.z), 1e-6);
+}
+
+float3 ViewPosition(float2 uv, float distance)
+{
+	float2 ndc = float2(uv.x*2.0 - 1.0, 1.0 - uv.y*2.0);
+	return float3(ndc.x*distance*projection.x, ndc.y*distance*projection.y,
+	              distance);
+}
+
+float2 ProjectToUV(float3 p)
+{
+	return float2(p.x/(p.z*projection.x)*0.5 + 0.5,
+	              0.5 - p.y/(p.z*projection.y)*0.5);
+}
+
+float4 PSAO(VSOut i) : SV_Target
+{
+	float d = aoSrc.SampleLevel(aoSample, i.uv, 0);
+	if(d >= 0.99999)
+		return float4(1.0, 1.0, 1.0, 1.0);
+
+	float distance = ViewDepth(i.uv);
+	float3 P = ViewPosition(i.uv, distance);
+
+	float3 dpx = ddx(P);
+	float3 dpy = ddy(P);
+	float3 N = cross(dpx, dpy);
+	float len = length(N);
+	if(len < 1e-6)
+		return float4(1.0, 1.0, 1.0, 1.0);
+	N /= len;
+	float3 toEye = normalize(-P);
+	if(dot(N, toEye) < 0.0)
+		N = -N;
+
+	// The same 4x4 tile the Direct3D 9 half uploads, so the two AO patterns are
+	// the same, not merely the same kind.
+	int nx = ((int)(i.uv.x*texel.z)) & 3;
+	int ny = ((int)(i.uv.y*texel.w)) & 3;
+	float3 rnd = noise[ny*4 + nx].xyz*2.0 - 1.0;
+	float3 T = rnd - N*dot(rnd, N);
+	float tlen = length(T);
+	T = tlen > 1e-4 ? T/tlen : float3(1.0, 0.0, 0.0);
+	float3 B = cross(N, T);
+
+	float radius = min(params.x, distance*0.5);
+	float bias = params.y;
+	float count = max(params.z, 1.0);
+	float occlusion = 0.0;
+
+	[loop] for(int i = 0; i < 32; i++){
+		if((float)i >= count)
+			break;
+		float3 s = kernel[i].xyz;
+		float3 sp = P + float3(s.x*T.x + s.y*B.x + s.z*N.x,
+		                       s.x*T.y + s.y*B.y + s.z*N.y,
+		                       s.x*T.z + s.y*B.z + s.z*N.z)*radius;
+		if(sp.z <= 0.05)
+			continue;
+		float2 suv = ProjectToUV(sp);
+		if(suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0)
+			continue;
+		float sd = ViewDepth(suv);
+		float behind = sp.z - sd;
+		float range = saturate(radius/max(abs(distance - sd), 1e-3));
+		if(behind > bias)
+			occlusion += range;
+	}
+
+	float ao = 1.0 - occlusion/count;
+	return float4(ao, ao, ao, 1.0);
+}
+
+// Five by five, weighted by which taps belong to the same surface: the depth of
+// each tap comes from the frame buffer, so a car's contact cannot bleed onto the
+// road behind it.
+float4 PSBlur(VSOut i) : SV_Target
+{
+	// Distances in metres, not the buffer's non-linear depth: two taps belong to
+	// the same surface when they are centimetres apart in the world.
+	float centre = projection.z*projection.w /
+	               max(projection.w - aoSecond.SampleLevel(aoSample, i.uv, 0)*
+	                   (projection.w - projection.z), 1e-6);
+	float total = 0.0;
+	float weight = 0.0;
+	[unroll] for(int y = -2; y <= 2; y++)
+		[unroll] for(int x = -2; x <= 2; x++){
+			float2 uv = i.uv + float2(x, y)*texel.xy;
+			float depth = projection.z*projection.w /
+			              max(projection.w - aoSecond.SampleLevel(
+			                      aoSample, uv, 0)*(projection.w - projection.z),
+			                  1e-6);
+			float w = saturate(1.0 - abs(depth - centre)*params.y);
+			total += aoSrc.SampleLevel(aoSample, uv, 0).r*w;
+			weight += w;
+		}
+	return float4(total/max(weight, 1e-4), 0.0, 0.0, 1.0);
+}
+
+// The contact term as a black quad whose alpha is how much of the frame the
+// occlusion takes away; the blend does the multiply.
+float4 PSComposite(VSOut i) : SV_Target
+{
+	float ao = aoSrc.SampleLevel(aoSample, i.uv, 0).r;
+	return float4(0.0, 0.0, 0.0, saturate(params.w*(1.0 - ao)));
+}
+)";
+
+struct AoState
+{
+	ID3D12Resource *raw[2];	// contact, sky
+	ID3D12Resource *blurred[2];
+	int32 width, height;
+	uint32 rawSrv[2], blurredSrv[2];
+	int32 rawState[2], blurredState[2];
+	D3D12_CPU_DESCRIPTOR_HANDLE rawRTV[2], blurredRTV[2];
+	ID3D12DescriptorHeap *rtvHeap;
+	ID3D12RootSignature *root;
+	ID3D12PipelineState *hemi, *blur, *composite;
+	ID3D12Resource *constants;
+	uint8 *constantsPtr;
+	D3D12_GPU_VIRTUAL_ADDRESS constantsGpu;
+	bool32 enabled;
+	bool32 pending;
+	bool32 ready;
+	float strength, radius, skyRadius, skyStrength;
+	int32 samples;
+};
+static AoState ao;
+
+// CoralAO's kernel and noise, generated with its own generator and seed so the
+// two backends tap the same directions in the same order.
+static void
+aoBuildKernel(float *out)
+{
+	uint32 seed = 0x9e3779b9;
+	struct Rnd {
+		uint32 *s;
+		float next()
+		{
+			*s = *s*1664525u + 1013904223u;
+			return (float)((*s >> 8) & 0xFFFFFF)/16777215.0f;
+		}
+	} rnd = { &seed };
+
+	for(int32 i = 0; i < 32; i++){
+		float x = rnd.next()*2.0f - 1.0f;
+		float y = rnd.next()*2.0f - 1.0f;
+		float z = rnd.next();
+		float len = sqrtf(x*x + y*y + z*z);
+		if(len < 1e-3f){
+			x = 0.0f;
+			y = 0.0f;
+			z = 1.0f;
+			len = 1.0f;
+		}
+		float spread = 0.2f + 0.8f*((float)i/32.0f);
+		float length = 0.4f + 0.6f*rnd.next();
+		out[i*4+0] = x/len*spread*length;
+		out[i*4+1] = y/len*spread*length;
+		out[i*4+2] = z/len*spread*length;
+		out[i*4+3] = 0.0f;
+	}
+	for(int32 i = 0; i < 16; i++){
+		out[128+i*4+0] = rnd.next();
+		out[128+i*4+1] = rnd.next();
+		out[128+i*4+2] = rnd.next();
+		out[128+i*4+3] = 1.0f;
+	}
+}
+
+void
+aoSetParams(float strength, float radius, float skyRadius, int32 samples,
+            float skyStrength)
+{
+	ao.strength = strength;
+	ao.radius = radius;
+	ao.skyRadius = skyRadius;
+	ao.samples = samples;
+	ao.skyStrength = skyStrength;
+	ao.enabled = strength > 0.0f && samples > 0 ? 1 : 0;
+	// The settings are only valid for the frame that published them: the pass is
+	// part of Coral's frame, so a Coral-off frame must never run it on the last
+	// strengths Coral left behind.
+	ao.pending = 1;
+}
+
+bool32
+aoHasSky(void)
+{
+	return ao.ready && ao.skyStrength > 0.0f ? 1 : 0;
+}
+
+uint32
+aoSkySrv(void)
+{
+	return aoHasSky() ? ao.blurredSrv[1] : 0xFFFFFFFF;
+}
+
+static bool32
+aoCreateTarget(int32 slot, bool32 blurred, ID3D12Resource **out)
+{
+	D3D12_HEAP_PROPERTIES heap;
+	memset(&heap, 0, sizeof(heap));
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+	D3D12_RESOURCE_DESC desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = ao.width;
+	desc.Height = ao.height;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = DXGI_FORMAT_R16_FLOAT;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+	D3D12_CLEAR_VALUE clear;
+	memset(&clear, 0, sizeof(clear));
+	clear.Format = DXGI_FORMAT_R16_FLOAT;
+	clear.Color[0] = 1.0f;
+	clear.Color[3] = 1.0f;
+	if(FAILED(d12.dev->CreateCommittedResource(
+	           &heap, D3D12_HEAP_FLAG_NONE, &desc,
+	           D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(out))))
+		return 0;
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+	rtv.ptr = ao.rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr +
+	          (SIZE_T)(slot*2 + (blurred ? 1 : 0)) *
+	          d12.dev->GetDescriptorHandleIncrementSize(
+	              D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	(blurred ? ao.blurredRTV[slot] : ao.rawRTV[slot]) = rtv;
+	d12.dev->CreateRenderTargetView(*out, nil, rtv);
+
+	uint32 *srv = blurred ? &ao.blurredSrv[slot] : &ao.rawSrv[slot];
+	if(*srv == 0xFFFFFFFF)
+		*srv = allocSrvSlot();
+	D3D12_SHADER_RESOURCE_VIEW_DESC view;
+	memset(&view, 0, sizeof(view));
+	view.Format = DXGI_FORMAT_R16_FLOAT;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	view.Texture2D.MipLevels = 1;
+	d12.dev->CreateShaderResourceView(*out, &view, srvCpu(*srv));
+	return 1;
+}
+
+static void
+aoReleaseTargets(void)
+{
+	for(int32 i = 0; i < 2; i++){
+		if(ao.raw[i]){ ao.raw[i]->Release(); ao.raw[i] = nil; }
+		if(ao.blurred[i]){ ao.blurred[i]->Release(); ao.blurred[i] = nil; }
+	}
+	ao.width = ao.height = 0;
+	ao.ready = 0;
+}
+
+static bool32
+aoEnsureTargets(void)
+{
+	int32 w = d12.width/2 > 0 ? d12.width/2 : 1;
+	int32 h = d12.height/2 > 0 ? d12.height/2 : 1;
+	if(ao.width == w && ao.height == h && ao.raw[0])
+		return 1;
+	aoReleaseTargets();
+	if(ao.rtvHeap == nil){
+		D3D12_DESCRIPTOR_HEAP_DESC desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		desc.NumDescriptors = 4;
+		if(FAILED(d12.dev->CreateDescriptorHeap(&desc,
+		                                        IID_PPV_ARGS(&ao.rtvHeap))))
+			return 0;
+	}
+	ao.width = w;
+	ao.height = h;
+	for(int32 i = 0; i < 2; i++){
+		ao.rawState[i] = ao.blurredState[i] =
+			(int32)D3D12_RESOURCE_STATE_RENDER_TARGET;
+		if(!aoCreateTarget(i, 0, &ao.raw[i]))
+			return 0;
+		if(!aoCreateTarget(i, 1, &ao.blurred[i]))
+			return 0;
+	}
+	ao.ready = 1;
+	return 1;
+}
+
+static bool32
+aoCreatePipeline(void)
+{
+	if(ao.composite)
+		return 1;
+
+	D3D12_ROOT_PARAMETER params[4];
+	memset(params, 0, sizeof(params));
+	params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+	params[0].Constants.ShaderRegister = 0;
+	params[0].Constants.Num32BitValues = 12;
+	params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+	params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+	params[1].Descriptor.ShaderRegister = 1;
+	params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+	D3D12_DESCRIPTOR_RANGE ranges[2];
+	memset(ranges, 0, sizeof(ranges));
+	for(int32 i = 0; i < 2; i++){
+		ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+		ranges[i].NumDescriptors = 1;
+		ranges[i].BaseShaderRegister = i;
+		ranges[i].OffsetInDescriptorsFromTableStart = 0;
+		params[2+i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+		params[2+i].DescriptorTable.NumDescriptorRanges = 1;
+		params[2+i].DescriptorTable.pDescriptorRanges = &ranges[i];
+		params[2+i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	}
+
+	D3D12_STATIC_SAMPLER_DESC samplers[2];
+	memset(samplers, 0, sizeof(samplers));
+	samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+	samplers[0].AddressU = samplers[0].AddressV = samplers[0].AddressW =
+		D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+	samplers[0].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+	samplers[0].MaxLOD = D3D12_FLOAT32_MAX;
+	samplers[0].ShaderRegister = 0;
+	samplers[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+	samplers[1] = samplers[0];
+	samplers[1].ShaderRegister = 1;
+
+	D3D12_ROOT_SIGNATURE_DESC desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.NumParameters = 4;
+	desc.pParameters = params;
+	desc.NumStaticSamplers = 2;
+	desc.pStaticSamplers = samplers;
+	desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+	ID3DBlob *sig = nil;
+	if(FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1,
+	                                      &sig, nil)))
+		return 0;
+	HRESULT hr = d12.dev->CreateRootSignature(0, sig->GetBufferPointer(),
+	                                          sig->GetBufferSize(),
+	                                          IID_PPV_ARGS(&ao.root));
+	sig->Release();
+	if(FAILED(hr))
+		return 0;
+
+	ID3DBlob *vs = nil, *ps = nil;
+	if(!compile(aoSource, "coralAO.hlsl", "VSMain", "vs_5_1", &vs))
+		return 0;
+	if(!compile(aoSource, "coralAO.hlsl", "PSAO", "ps_5_1", &ps)){
+		vs->Release();
+		return 0;
+	}
+
+	struct { const char *entry; DXGI_FORMAT format; bool32 blend;
+	         ID3D12PipelineState **out; } states[3] = {
+		{ "PSAO", DXGI_FORMAT_R16_FLOAT, 0, &ao.hemi },
+		{ "PSBlur", DXGI_FORMAT_R16_FLOAT, 0, &ao.blur },
+		{ "PSComposite", DXGI_FORMAT_R16G16B16A16_FLOAT, 1, &ao.composite },
+	};
+	for(int32 i = 0; i < 3; i++){
+		ID3DBlob *entry = i == 0 ? ps : nil;
+		if(i != 0 &&
+		   !compile(aoSource, "coralAO.hlsl", states[i].entry, "ps_5_1", &entry)){
+			vs->Release();
+			ps->Release();
+			return 0;
+		}
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pso;
+		memset(&pso, 0, sizeof(pso));
+		pso.pRootSignature = ao.root;
+		pso.VS.pShaderBytecode = vs->GetBufferPointer();
+		pso.VS.BytecodeLength = vs->GetBufferSize();
+		pso.PS.pShaderBytecode = entry->GetBufferPointer();
+		pso.PS.BytecodeLength = entry->GetBufferSize();
+		pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pso.RasterizerState.DepthClipEnable = FALSE;
+		pso.DepthStencilState.DepthEnable = FALSE;
+		pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		if(states[i].blend){
+			pso.BlendState.RenderTarget[0].BlendEnable = TRUE;
+			pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+			pso.BlendState.RenderTarget[0].DestBlend =
+				D3D12_BLEND_INV_SRC_ALPHA;
+		}else
+			pso.BlendState.RenderTarget[0].BlendEnable = FALSE;
+		pso.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+		pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+		pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+		pso.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+		pso.BlendState.RenderTarget[0].RenderTargetWriteMask =
+			D3D12_COLOR_WRITE_ENABLE_ALL;
+		pso.SampleMask = UINT_MAX;
+		pso.NumRenderTargets = 1;
+		pso.RTVFormats[0] = states[i].format;
+		pso.SampleDesc.Count = 1;
+		if(FAILED(d12.dev->CreateGraphicsPipelineState(
+		           &pso, IID_PPV_ARGS(states[i].out)))){
+			if(i != 0)
+				entry->Release();
+			vs->Release();
+			ps->Release();
+			return 0;
+		}
+		if(i != 0)
+			entry->Release();
+	}
+	vs->Release();
+	ps->Release();
+
+	// One constant buffer for the kernel and the noise tile: they are generated
+	// here, with CoralAO's own generator, so the pattern matches Direct3D 9.
+	ao.constants = createUploadRing(1024, &ao.constantsPtr);
+	if(ao.constants == nil)
+		return 0;
+	ao.constantsGpu = ao.constants->GetGPUVirtualAddress();
+	aoBuildKernel((float*)ao.constantsPtr);
+	return 1;
+}
+
+static void
+aoBarrier(ID3D12Resource *resource, int32 *state, D3D12_RESOURCE_STATES after)
+{
+	if(*state == (int32)after)
+		return;
+	D3D12_RESOURCE_BARRIER b;
+	memset(&b, 0, sizeof(b));
+	b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	b.Transition.pResource = resource;
+	b.Transition.Subresource = 0;
+	b.Transition.StateBefore = (D3D12_RESOURCE_STATES)*state;
+	b.Transition.StateAfter = after;
+	d12.list->ResourceBarrier(1, &b);
+	*state = (int32)after;
+}
+
+static void
+aoDraw(ID3D12PipelineState *pso, D3D12_CPU_DESCRIPTOR_HANDLE target,
+       int32 width, int32 height, const float *params, uint32 src,
+       uint32 second)
+{
+	d12.list->OMSetRenderTargets(1, &target, FALSE, nil);
+	D3D12_VIEWPORT vp;
+	vp.TopLeftX = 0.0f;
+	vp.TopLeftY = 0.0f;
+	vp.Width = (float)width;
+	vp.Height = (float)height;
+	vp.MinDepth = 0.0f;
+	vp.MaxDepth = 1.0f;
+	d12.list->RSSetViewports(1, &vp);
+	D3D12_RECT sc;
+	sc.left = 0;
+	sc.top = 0;
+	sc.right = width;
+	sc.bottom = height;
+	d12.list->RSSetScissorRects(1, &sc);
+	d12.list->SetGraphicsRootSignature(ao.root);
+	d12.list->SetPipelineState(pso);
+	d12.list->SetGraphicsRoot32BitConstants(0, 12, params, 0);
+	d12.list->SetGraphicsRootConstantBufferView(1, ao.constantsGpu);
+	d12.list->SetGraphicsRootDescriptorTable(2, srvGpu(src));
+	d12.list->SetGraphicsRootDescriptorTable(3, srvGpu(second));
+	d12.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	d12.list->DrawInstanced(3, 1, 0, 0);
+	drawCalls++;
+}
+
+// The two hemisphere passes and their blurs. Called from the device at the end
+// of the frame, after the scene and before the HDR resolve, because that is when
+// the frame depth is complete and the resolve has not happened yet.
+void
+aoRun(void)
+{
+	if(!d12.real || !d12.frameOpen || !ao.enabled)
+		return;
+	// One shot per published setting: if Coral stops drawing its frame, the pass
+	// stops with it, rather than repeating the last frame's occlusion.
+	if(!ao.pending)
+		return;
+	ao.pending = 0;
+	if(d12.depth == nil || d12.depthSrv == 0xFFFFFFFF)
+		return;
+	if(!aoEnsureTargets() || !aoCreatePipeline())
+		return;
+
+	Camera *cam = (Camera*)engine->currentCamera;
+	if(cam == nil)
+		return;
+
+	// Depth target -> texture for the pass, and back to a target afterwards.
+	if(d12.depthState != (int32)D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE){
+		D3D12_RESOURCE_BARRIER b;
+		memset(&b, 0, sizeof(b));
+		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b.Transition.pResource = d12.depth;
+		b.Transition.Subresource = 0;
+		b.Transition.StateBefore =
+			(D3D12_RESOURCE_STATES)d12.depthState;
+		b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+		d12.list->ResourceBarrier(1, &b);
+		d12.depthState = (int32)D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+	}
+
+	float px = 1.0f/(float)ao.width;
+	float py = 1.0f/(float)ao.height;
+	uint32 white = whiteSrvSlot();
+	float nearPlane = cam->nearPlane;
+	float farPlane = cam->farPlane;
+
+	float hemisphere[12] = { cam->viewWindow.x, cam->viewWindow.y, nearPlane,
+	                         farPlane, ao.skyRadius, 0.02f*ao.skyRadius + 0.01f,
+	                         (float)ao.samples, ao.skyStrength, px, py,
+	                         (float)ao.width, (float)ao.height };
+	float contact[12] = { cam->viewWindow.x, cam->viewWindow.y, nearPlane,
+	                      farPlane, ao.radius, 0.02f*ao.radius + 0.01f,
+	                      (float)ao.samples, ao.strength, px, py,
+	                      (float)ao.width, (float)ao.height };
+
+	// The sky term first: it is the one the lighting reads next frame.
+	if(ao.skyStrength > 0.0f){
+		aoBarrier(ao.raw[1], &ao.rawState[1],
+		          D3D12_RESOURCE_STATE_RENDER_TARGET);
+		aoDraw(ao.hemi, ao.rawRTV[1], ao.width, ao.height, hemisphere,
+		       d12.depthSrv, white);
+		aoBarrier(ao.raw[1], &ao.rawState[1],
+		          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	}
+	aoBarrier(ao.raw[0], &ao.rawState[0],
+	          D3D12_RESOURCE_STATE_RENDER_TARGET);
+	aoDraw(ao.hemi, ao.rawRTV[0], ao.width, ao.height, contact, d12.depthSrv,
+	       white);
+	aoBarrier(ao.raw[0], &ao.rawState[0],
+	          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	// Which target each blur writes, and the depth tolerance in 1/metres.
+	float blurSky[12];
+	memcpy(blurSky, hemisphere, sizeof(blurSky));
+	blurSky[4] = 1.0f;	// x: unused, kept uniform
+	blurSky[5] = 1.0f/2.0f;	// sky: taps two metres apart still average
+	if(ao.skyStrength > 0.0f){
+		aoDraw(ao.blur, ao.blurredRTV[1], ao.width, ao.height, blurSky,
+		       ao.rawSrv[1], d12.depthSrv);
+	}
+	float blurContact[12];
+	memcpy(blurContact, contact, sizeof(blurContact));
+	blurContact[4] = 1.0f;
+	blurContact[5] = 1.0f/0.15f;	// contact: fifteen centimetres
+	aoBarrier(ao.blurred[0], &ao.blurredState[0],
+	          D3D12_RESOURCE_STATE_RENDER_TARGET);
+	aoDraw(ao.blur, ao.blurredRTV[0], ao.width, ao.height, blurContact,
+	       ao.rawSrv[0], d12.depthSrv);
+	aoBarrier(ao.blurred[0], &ao.blurredState[0],
+	          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	// The contact term onto the scene target, handed back to the frame after.
+	D3D12_CPU_DESCRIPTOR_HANDLE dsv =
+		d12.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	d12.list->OMSetRenderTargets(1, &d12.sceneRTV, FALSE, &dsv);
+	aoDraw(ao.composite, d12.sceneRTV, d12.width, d12.height, contact,
+	       ao.blurredSrv[0], white);
+
 }
 
 // --- open/close ------------------------------------------------------------

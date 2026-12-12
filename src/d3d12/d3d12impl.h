@@ -48,6 +48,10 @@ struct DeviceState
 	uint32 rtvNext;
 	ID3D12Resource *depth;
 	ID3D12DescriptorHeap *dsvHeap;
+	// The frame's depth as a texture, for the AO pass, and the state it is in so
+	// the transition back to a depth target is also tracked.
+	uint32 depthSrv;
+	int32 depthState;
 	// The target the scene is drawing into. It is the backbuffer's RTV unless
 	// CoralHDR is on, in which case it is the floating point scene target; the
 	// shadow pass restores this one when it is done, not the backbuffer.
@@ -240,6 +244,13 @@ uint32 shadowSrvSlot(void);
 // resolved onto the backbuffer with an exposure, a tone curve and a bloom. The
 // device binds the target at frame begin and resolves it just before present;
 // the game only publishes the numbers through the public header.
+// CoralAO's passes on the frame's own depth: parameters from the game, the
+// hemisphere and the blurs in the backend, the composite before the HDR resolve.
+void aoSetParams(float strength, float radius, float skyRadius, int32 samples,
+	float skyStrength);
+uint32 aoSkySrv(void);
+void aoRun(void);
+
 bool32 hdrFrameBegin(void);
 void hdrResolve(void);
 void im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
