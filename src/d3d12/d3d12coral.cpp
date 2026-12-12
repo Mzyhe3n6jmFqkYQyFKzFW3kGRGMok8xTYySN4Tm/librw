@@ -503,6 +503,12 @@ float4 PSMain(VSOut input) : SV_Target
 			float fres = 0.04 + 0.96*pow(1.0 - NoV, 5.0);
 			lit += gloss*glossMul*fres*(env + sunColor.rgb*NoL);
 		}
+		if(debugView > 14.5 && debugView < 16.5){
+			float3 term = debugView < 15.5
+			              ? float3(NoL, occlusionAmount, 0.0)
+			              : float3(env.r, NoL, occlusionAmount);
+			return float4(min(term, float3(1.0, 1.0, 1.0)), 1.0);
+		}
 		if(debugView > 8.5 && debugView < 15.5){
 			float3 term = debugView < 9.5 ? termAmb
 			              : debugView < 10.5 ? termSun
