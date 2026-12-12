@@ -197,7 +197,7 @@ float3 AmbientLight(float3 n)
 // being zero is what makes the ground truth on both backends the same frame.
 float SkyVisibility(float2 uv)
 {
-	return 1.0;
+	return skyVisTex.SampleLevel(samp0, uv, 0.0);
 }
 
 float2 EnvBRDF(float NoV, float rough)
@@ -843,6 +843,23 @@ createCoralRoot(void)
 	params[9].DescriptorTable.pDescriptorRanges = &range;
 	params[9].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
+	// t7: CoralAO's sky visibility. The slot was declared and left empty, which is
+	// what the validation layer has been reporting as an empty root descriptor
+	// table: the shader's SkyVisibility() was a stub returning 1.0 because nothing
+	// could bind a texture to it. An empty table in a root signature is a missing
+	// feature, not a validation nuisance.
+	static D3D12_DESCRIPTOR_RANGE aoRange;
+	memset(&aoRange, 0, sizeof(aoRange));
+	aoRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+	aoRange.NumDescriptors = 1;
+	aoRange.BaseShaderRegister = 7;
+	aoRange.RegisterSpace = 0;
+	aoRange.OffsetInDescriptorsFromTableStart = 0;
+	params[10].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+	params[10].DescriptorTable.NumDescriptorRanges = 1;
+	params[10].DescriptorTable.pDescriptorRanges = &aoRange;
+	params[10].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
 	D3D12_STATIC_SAMPLER_DESC samplers[2];
 	memset(samplers, 0, sizeof(samplers));
 	samplers[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -1155,6 +1172,12 @@ objBeginAtomic(Atomic *atomic)
 	if(shadow == 0xFFFFFFFF)
 		shadow = whiteSrvSlot();
 	d12.list->SetGraphicsRootDescriptorTable(9, srvGpu(shadow));
+	// The AO visibility: the pass's blurred result when it has one, white
+	// otherwise, so "AO off" multiplies env by exactly 1.
+	uint32 visibility = aoSkySrv();
+	if(visibility == 0xFFFFFFFF)
+		visibility = whiteSrvSlot();
+	d12.list->SetGraphicsRootDescriptorTable(10, srvGpu(visibility));
 	return 1;
 }
 
@@ -3234,12 +3257,11 @@ aoRun(void)
 	aoBarrier(ao.blurred[0], &ao.blurredState[0],
 	          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-	// The contact term onto the scene target, handed back to the frame after.
-	D3D12_CPU_DESCRIPTOR_HANDLE dsv =
-		d12.dsvHeap->GetCPUDescriptorHandleForHeapStart();
-	d12.list->OMSetRenderTargets(1, &d12.sceneRTV, FALSE, &dsv);
-	aoDraw(ao.composite, d12.sceneRTV, d12.width, d12.height, contact,
-	       ao.blurredSrv[0], white);
+	// The composite used to multiply the whole frame by the blurred result here.
+	// With the visibility wired into the shading (SkyVisibility feeds env, per
+	// surface, through t7), a full-screen composite would apply the term a second
+	// time - the same mistake as an HDR frame tone-mapped twice. The blurred
+	// result is only a texture now, and the shaded pass owns the term.
 
 }
 
