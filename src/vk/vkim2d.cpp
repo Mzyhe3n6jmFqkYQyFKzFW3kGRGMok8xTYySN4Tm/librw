@@ -165,6 +165,13 @@ createSamplers(void)
 		info.addressModeW = info.addressModeU;
 		info.anisotropyEnable = VK_FALSE;
 		info.maxAnisotropy = 1.0f;
+		// Without this the sampler's LOD range is 0..0, which means the base
+		// level is the only one it can ever read: every texture is sampled at
+		// full resolution however far away and however grazing the angle, and
+		// a wall at five metres turns into vertical streaks. The laziest
+		// possible default, and the one a zeroed VkSamplerCreateInfo gives you.
+		info.minLod = 0.0f;
+		info.maxLod = VK_LOD_CLAMP_NONE;
 		info.compareEnable = VK_FALSE;
 		info.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
 		info.unnormalizedCoordinates = VK_FALSE;
