@@ -3153,6 +3153,26 @@ shadowDump(void)
 			        buckets[5], buckets[6], buckets[7], buckets[8], buckets[9],
 			        nan);
 
+			// The map itself, so it can be looked at instead of argued about:
+			// a PGM, dark where the map holds a near surface and white where it
+			// is empty. A caster in the road, the world mirrored, the box's
+			// edge cutting something - each is one look.
+			{
+				FILE *m = fopen("shadowmap.pgm", "wb");
+				if(m != nil){
+					fprintf(m, "P5\n%d %d\n255\n", res, res);
+					for(int32 i = 0; i < res*res; i++){
+						float d = pixels[i];
+						int32 g = d >= 0.9999f ? 255 :
+						          (int32)(d*255.0f + 0.5f);
+						if(g < 0) g = 0;
+						if(g > 255) g = 255;
+						fputc(g, m);
+					}
+					fclose(m);
+				}
+			}
+
 			// The compare itself, on a grid across the open road, printed in
 			// the same units the shader uses: the receiver's depth from the
 			// rows, the depth the map holds at the texel it samples, the bias
