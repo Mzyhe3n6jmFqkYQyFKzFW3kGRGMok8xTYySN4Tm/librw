@@ -400,6 +400,8 @@ void requestDepthImage(Raster *cameraTexture, const char *path);
 // uploaded and drawn, off afterwards; the ring resets once a frame.
 void casterVertexPass(bool32 on);
 uint64 casterRingBytes(void);
+uint64 casterRingCapacity(void);
+uint64 casterRingOverflows(void);
 
 // The alpha test a draw uses. The caster pass in CoralShadow draws a leaf
 // billboard through this pipeline, and without a reference the whole quad casts

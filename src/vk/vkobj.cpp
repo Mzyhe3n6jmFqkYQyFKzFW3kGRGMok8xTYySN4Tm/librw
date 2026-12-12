@@ -684,6 +684,12 @@ casterVertexPass(bool32 on)
 uint64
 casterRingBytes(void) { return vk.casterRing.used; }
 
+uint64
+casterRingCapacity(void) { return vk.casterRing.size; }
+
+uint64
+casterRingOverflows(void) { return vk.casterRingOverflows; }
+
 static uint64
 ringUpload(const void *data, uint64 bytes)
 {
