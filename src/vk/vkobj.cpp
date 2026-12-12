@@ -37,12 +37,43 @@ namespace vulkan {
 
 #include "shaders/obj/obj_vs.inc"
 #include "shaders/obj/obj_ps.inc"
+#include "shaders/obj/stock_vs.inc"
+#include "shaders/obj/stock_ps.inc"
 
 enum { MAX_IM3D_VERTICES = 10000 };
 enum { OBJ_PIPE_MAX = 96 };
 
+// The engine's own lighting record: `standardConstants.h`'s registers as one
+// block, in the order stock.hlsl declares. The field order and the padding are
+// the contract; StockConstantsMatches checks the size against the shader's
+// block (64 + 64 + 64 + 6*16 + 8*48 + 2*16 = 704).
+struct StockConstants
+{
+	float combinedMat[16];
+	float worldMat[16];
+	float normalMat[16];
+	float matCol[4];
+	float surfProps[4];
+	float fogData[4];
+	float ambientLight[4];
+	float lightCounts[4];
+	float firstLight[4];
+	struct
+	{
+		float color[4];
+		float position[4];
+		float direction[4];
+	} lights[8];
+	float fogColour[4];
+	float alphaParams[4];
+};
+
+enum { STOCK_CONSTANTS_SIZE = 704 };
+
 static VkShaderModule objVS;
 static VkShaderModule objPS;
+static VkShaderModule stockVS;
+static VkShaderModule stockPS;
 
 // The state a pipeline is built for. Vulkan 1.0 has no dynamic topology, no
 // dynamic blend and no dynamic depth state, so these six numbers *are* the
@@ -65,6 +96,11 @@ struct PipeEntry
 
 static PipeEntry pipes[OBJ_PIPE_MAX];
 static uint32 numPipes;
+// The stock (lit) object pass has its own pipelines: a different vertex shader
+// reads the normal, so it is a different input layout as well as a different
+// program.
+static PipeEntry stockPipes[OBJ_PIPE_MAX];
+static uint32 numStockPipes;
 
 // --- buffers -------------------------------------------------------------
 
@@ -133,17 +169,17 @@ cullMode(uint32 rw)
 }
 
 static VkPipeline
-createObjectPipeline(const PipeKey *key)
+createObjectPipeline(const PipeKey *key, bool32 stock)
 {
 	VkPipelineShaderStageCreateInfo stages[2];
 	memset(stages, 0, sizeof(stages));
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = objVS;
+	stages[0].module = stock ? stockVS : objVS;
 	stages[0].pName = "VSMain";
 	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = objPS;
+	stages[1].module = stock ? stockPS : objPS;
 	stages[1].pName = "PSMain";
 
 	VkVertexInputBindingDescription binding;
@@ -159,10 +195,16 @@ createObjectPipeline(const PipeKey *key)
 	attributes[numAttributes].format = VK_FORMAT_R32G32B32_SFLOAT;
 	attributes[numAttributes].offset = (uint32)offsetof(Im3DVertex, position);
 	numAttributes++;
-	// The normal is in the vertex stream but not in this shader yet: it arrives
-	// with the shading pass, and a pipeline that declares an input the shader
-	// does not read is a validation warning per pipeline. The data stays in the
-	// buffer, so adding it back is one attribute description.
+	if(stock){
+		// The engine's lighting model reads the normal; the flat Im3D shader
+		// does not, and a pipeline that declares an input its shader ignores is
+		// a validation warning per pipeline.
+		attributes[numAttributes].location = 1;
+		attributes[numAttributes].binding = 0;
+		attributes[numAttributes].format = VK_FORMAT_R32G32B32_SFLOAT;
+		attributes[numAttributes].offset = (uint32)offsetof(Im3DVertex, normal);
+		numAttributes++;
+	}
 	attributes[numAttributes].location = 2;
 	attributes[numAttributes].binding = 0;
 	attributes[numAttributes].format = VK_FORMAT_B8G8R8A8_UNORM;
@@ -276,7 +318,7 @@ createObjectPipeline(const PipeKey *key)
 }
 
 static VkPipeline
-pipelineFor(uint32 topology)
+pipelineFor(uint32 topology, bool32 stock)
 {
 	// The state comes from the cache the engine fills, with the two fields the
 	// reference backend pins: no culling (the map was proven with it off, and a
@@ -292,30 +334,33 @@ pipelineFor(uint32 topology)
 	key.zTest = 1;
 	key.cull = CULLNONE;
 
-	for(uint32 i = 0; i < numPipes; i++)
-		if(pipes[i].key.topology == key.topology &&
-		   pipes[i].key.srcBlend == key.srcBlend &&
-		   pipes[i].key.dstBlend == key.dstBlend &&
-		   pipes[i].key.zWrite == key.zWrite &&
-		   pipes[i].key.zTest == key.zTest &&
-		   pipes[i].key.cull == key.cull)
-			return pipes[i].pipeline;
+	PipeEntry *cache = stock ? stockPipes : pipes;
+	uint32 *count = stock ? &numStockPipes : &numPipes;
 
-	if(numPipes >= OBJ_PIPE_MAX){
+	for(uint32 i = 0; i < *count; i++)
+		if(cache[i].key.topology == key.topology &&
+		   cache[i].key.srcBlend == key.srcBlend &&
+		   cache[i].key.dstBlend == key.dstBlend &&
+		   cache[i].key.zWrite == key.zWrite &&
+		   cache[i].key.zTest == key.zTest &&
+		   cache[i].key.cull == key.cull)
+			return cache[i].pipeline;
+
+	if(*count >= OBJ_PIPE_MAX){
 		static bool32 said;
 		if(!said){
 			said = 1;
 			logLine("object pipeline cache is full (%d); later states reuse the first\n",
 			        OBJ_PIPE_MAX);
 		}
-		return pipes[0].pipeline;
+		return cache[0].pipeline;
 	}
-	VkPipeline pipeline = createObjectPipeline(&key);
+	VkPipeline pipeline = createObjectPipeline(&key, stock);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
-	pipes[numPipes].key = key;
-	pipes[numPipes].pipeline = pipeline;
-	numPipes++;
+	cache[*count].key = key;
+	cache[*count].pipeline = pipeline;
+	(*count)++;
 	return pipeline;
 }
 
@@ -369,7 +414,7 @@ fillConstants(ObjectConstants *c, const float *combined, RGBA colour, bool32 tex
 static bool32
 bindObject(const float *combined, RGBA colour, Raster *texture, uint32 topology)
 {
-	VkPipeline pipeline = pipelineFor(topology);
+	VkPipeline pipeline = pipelineFor(topology, 0);
 	if(pipeline == VK_NULL_HANDLE)
 		return 0;
 	vkCmdBindPipeline(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -380,6 +425,185 @@ bindObject(const float *combined, RGBA colour, Raster *texture, uint32 topology)
 
 	ObjectConstants c;
 	fillConstants(&c, combined, colour, textured);
+
+	uint8 *cpu;
+	uint32 offset = vkAllocConstants(sizeof(c), &cpu);
+	memcpy(cpu, &c, sizeof(c));
+
+	VkDescriptorSet textureSet = textureSetFor(texture);
+	if(textureSet == VK_NULL_HANDLE)
+		return 0;
+	VkDescriptorSet sets[3] = { vk.paramsSet, textureSet, samplerSetForState() };
+	vkCmdBindDescriptorSets(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS,
+	                        vk.pipeLayout, 0, 3, sets, 1, &offset);
+	return 1;
+}
+
+// --- the stock (lit) object pass -----------------------------------------
+
+// The part of the record that does not change per mesh: the matrices, the
+// ambient, the frame's lights and the fog. Filled once per atomic.
+static StockConstants stockBase;
+
+// Eight of each, the way `WorldLights` is written by enumerateLights and read
+// by the Direct3D 9 uploader.
+static void
+fillStockBase(Atomic *atomic, const RawMatrix *world, const float *combined, Camera *cam)
+{
+	memset(&stockBase, 0, sizeof(stockBase));
+	memcpy(stockBase.combinedMat, combined, sizeof(stockBase.combinedMat));
+	memcpy(stockBase.worldMat, world, sizeof(stockBase.worldMat));
+	// The normal matrix is the world matrix: the Direct3D 9 uploader notes the
+	// same TODO about the inverse transpose, and matching it is what keeps the
+	// two pictures comparable.
+	memcpy(stockBase.normalMat, world, sizeof(stockBase.normalMat));
+
+	float32 start = 0.0f, end = 0.0f;
+	if(cam){
+		start = cam->fogPlane;
+		end = cam->farPlane;
+	}
+	stockBase.fogData[0] = start;
+	stockBase.fogData[1] = end;
+	stockBase.fogData[2] = start != end ? 1.0f/(start - end) : 0.0f;
+	stockBase.fogData[3] = stateCache.fogEnable ? 0.0f : 1.0f;
+
+	RGBA fog = stateCache.fogColor;
+	stockBase.fogColour[0] = fog.red/255.0f;
+	stockBase.fogColour[1] = fog.green/255.0f;
+	stockBase.fogColour[2] = fog.blue/255.0f;
+	stockBase.fogColour[3] = 1.0f;
+
+	// A geometry that is lit asks the world for its lights; one that is not
+	// (an unlit prop, an effect) gets a black ambient and no lights, which is
+	// what Direct3D 9 does for the same atomic.
+	if((atomic->geometry->flags & Geometry::LIGHT) == 0 ||
+	   engine->currentWorld == nil)
+		return;
+
+	WorldLights lightData;
+	Light *directionals[8];
+	Light *locals[8];
+	lightData.directionals = directionals;
+	lightData.numDirectionals = 8;
+	lightData.locals = locals;
+	lightData.numLocals = 8;
+	((World*)engine->currentWorld)->enumerateLights(atomic, &lightData);
+
+	stockBase.ambientLight[0] = lightData.ambient.red;
+	stockBase.ambientLight[1] = lightData.ambient.green;
+	stockBase.ambientLight[2] = lightData.ambient.blue;
+	stockBase.ambientLight[3] = lightData.ambient.alpha;
+
+	int32 numDir = lightData.numDirectionals;
+	if(numDir > 8)
+		numDir = 8;
+	for(int32 i = 0; i < numDir; i++){
+		Light *l = lightData.directionals[i];
+		V3d at = l->getFrame()->getLTM()->at;
+		stockBase.lights[i].color[0] = l->color.red;
+		stockBase.lights[i].color[1] = l->color.green;
+		stockBase.lights[i].color[2] = l->color.blue;
+		stockBase.lights[i].direction[0] = at.x;
+		stockBase.lights[i].direction[1] = at.y;
+		stockBase.lights[i].direction[2] = at.z;
+	}
+
+	int32 numPoint = 0, numSpot = 0;
+	int32 numLocals = lightData.numLocals;
+	if(numLocals > 8)
+		numLocals = 8;
+	for(int32 i = 0; i < numLocals; i++){
+		Light *l = lightData.locals[i];
+		V3d pos = l->getFrame()->getLTM()->pos;
+		int32 slot;
+		if(l->getType() == Light::POINT){
+			slot = numDir + numPoint;
+			numPoint++;
+		}else if(l->getType() == Light::SPOT || l->getType() == Light::SOFTSPOT){
+			slot = numDir + 8 + numSpot;
+			numSpot++;
+		}else
+			continue;
+		if(slot >= 8)
+			continue;
+		stockBase.lights[slot].color[0] = l->color.red;
+		stockBase.lights[slot].color[1] = l->color.green;
+		stockBase.lights[slot].color[2] = l->color.blue;
+		stockBase.lights[slot].color[3] = l->radius;
+		stockBase.lights[slot].position[0] = pos.x;
+		stockBase.lights[slot].position[1] = pos.y;
+		stockBase.lights[slot].position[2] = pos.z;
+		if(l->getType() == Light::POINT){
+			stockBase.lights[slot].direction[3] = 0.0f;
+		}else{
+			V3d at = l->getFrame()->getLTM()->at;
+			stockBase.lights[slot].direction[0] = at.x;
+			stockBase.lights[slot].direction[1] = at.y;
+			stockBase.lights[slot].direction[2] = at.z;
+			stockBase.lights[slot].position[3] = l->minusCosAngle;
+			// the lower bound of the falloff: 0 for a soft spot, 1 for a hard one
+			stockBase.lights[slot].direction[3] =
+				l->getType() == Light::SOFTSPOT ? 0.0f : 1.0f;
+		}
+	}
+
+	stockBase.lightCounts[0] = (float)numDir;
+	stockBase.lightCounts[1] = (float)numPoint;
+	stockBase.lightCounts[2] = (float)numSpot;
+	// The pack keeps directionals then points then spots, so the point range
+	// starts after the directionals and the spot range after eight point slots:
+	// the shader reads the three indices, not the layout.
+	stockBase.firstLight[0] = 0.0f;
+	stockBase.firstLight[1] = (float)numDir;
+	stockBase.firstLight[2] = (float)(numDir + 8);
+
+	// One line, once, so a frame that comes out the wrong colour can be read
+	// from numbers instead of guessed at: what the ambient, the first
+	// directional and the counts actually are.
+	static int32 reported;
+	if(reported < 2 && numDir > 0){
+		reported++;
+		logLine("stock lighting: amb %.2f %.2f %.2f, dir %d/pt %d/sp %d, "
+		        "dir0 colour %.2f %.2f %.2f at %.2f %.2f %.2f\n",
+		        stockBase.ambientLight[0], stockBase.ambientLight[1],
+		        stockBase.ambientLight[2], numDir, numPoint, numSpot,
+		        stockBase.lights[0].color[0], stockBase.lights[0].color[1],
+		        stockBase.lights[0].color[2],
+		        stockBase.lights[0].direction[0], stockBase.lights[0].direction[1],
+		        stockBase.lights[0].direction[2]);
+	}
+}
+
+static bool32
+bindStockMesh(Material *m, Raster *texture, uint32 topology)
+{
+	VkPipeline pipeline = pipelineFor(topology, 1);
+	if(pipeline == VK_NULL_HANDLE)
+		return 0;
+	vkCmdBindPipeline(vk.cmd[vk.frame], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
+	bool32 textured = texture != nil && texture->type != Raster::CAMERA &&
+	                  getRasterExt(texture) != nil &&
+	                  getRasterExt(texture)->view != VK_NULL_HANDLE;
+
+	StockConstants c = stockBase;
+	if(m){
+		c.matCol[0] = m->color.red/255.0f;
+		c.matCol[1] = m->color.green/255.0f;
+		c.matCol[2] = m->color.blue/255.0f;
+		c.matCol[3] = m->color.alpha/255.0f;
+		c.surfProps[0] = m->surfaceProps.ambient;
+		c.surfProps[1] = m->surfaceProps.specular;
+		c.surfProps[2] = m->surfaceProps.diffuse;
+	}else{
+		c.matCol[0] = c.matCol[1] = c.matCol[2] = c.matCol[3] = 1.0f;
+		c.surfProps[0] = c.surfProps[1] = c.surfProps[2] = 1.0f;
+	}
+	c.alphaParams[0] = (float)stateCache.alphaTestFunc;
+	c.alphaParams[1] = stateCache.alphaTestRef/255.0f;
+	c.alphaParams[2] = textured ? 1.0f : 0.0f;
+	c.alphaParams[3] = 0.0f;
 
 	uint8 *cpu;
 	uint32 offset = vkAllocConstants(sizeof(c), &cpu);
@@ -675,6 +899,8 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 	RawMatrix::mult(&combined, &worldview, &cam->devProj);
 	const float *combinedf = (const float*)&combined;
 
+	fillStockBase(atomic, &world, combinedf, cam);
+
 	VkDeviceSize vertexOffset = 0;
 	VkBuffer vertexBuffer = (VkBuffer)header->vertexBuffer;
 	vkCmdBindVertexBuffers(vk.cmd[vk.frame], 0, 1, &vertexBuffer, &vertexOffset);
@@ -691,7 +917,7 @@ defaultRenderCB(Atomic *atomic, InstanceDataHeader *header)
 		if(m == nil)
 			continue;
 		Raster *raster = m->texture ? m->texture->raster : nil;
-		if(!bindObject(combinedf, m->color, raster, topology))
+		if(!bindStockMesh(m, raster, topology))
 			continue;
 		// The indices were rebased on the mesh's first vertex at instance time,
 		// so the draw puts that vertex back: without it every mesh whose range
@@ -844,7 +1070,17 @@ objOpen(void)
 	if(vkCreateShaderModule(vk.dev, &info, nil, &objPS) != VK_SUCCESS)
 		return 0;
 
+	info.codeSize = stock_vs_spirv_size;
+	info.pCode = stock_vs_spirv;
+	if(vkCreateShaderModule(vk.dev, &info, nil, &stockVS) != VK_SUCCESS)
+		return 0;
+	info.codeSize = stock_ps_spirv_size;
+	info.pCode = stock_ps_spirv;
+	if(vkCreateShaderModule(vk.dev, &info, nil, &stockPS) != VK_SUCCESS)
+		return 0;
+
 	numPipes = 0;
+	numStockPipes = 0;
 	// The two states every frame reaches: opaque geometry (depth test and write,
 	// no blend) and a cut-out that blends. Creating them here means the first
 	// map frame does not stall on a pipeline compile.
@@ -857,14 +1093,18 @@ objOpen(void)
 	stateCache.zWrite = 1;
 	stateCache.zTest = 1;
 	stateCache.cullMode = CULLNONE;
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, 0);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 1);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 1);
 
 	stateCache.srcBlend = BLENDSRCALPHA;
 	stateCache.destBlend = BLENDINVSRCALPHA;
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 0);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 1);
+	pipelineFor(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, 1);
 
 	stateCache.srcBlend = savedSrc;
 	stateCache.destBlend = savedDst;
@@ -872,7 +1112,8 @@ objOpen(void)
 	stateCache.zTest = savedZTest;
 	stateCache.cullMode = savedCull;
 
-	logLine("object pass ready: %u pipelines\n", numPipes);
+	logLine("object pass ready: %u pipelines (Im3D), %u (stock)\n", numPipes,
+	        numStockPipes);
 	return 1;
 }
 

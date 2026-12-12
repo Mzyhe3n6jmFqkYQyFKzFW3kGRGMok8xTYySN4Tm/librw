@@ -41,6 +41,8 @@ SHADERS = [
     ("im2d", "PSMain", "ps_6_0", "im2d_ps"),
     ("obj", "VSMain", "vs_6_0", "obj_vs"),
     ("obj", "PSMain", "ps_6_0", "obj_ps"),
+    ("stock", "VSMain", "vs_6_0", "stock_vs"),
+    ("stock", "PSMain", "ps_6_0", "stock_ps"),
 ]
 
 

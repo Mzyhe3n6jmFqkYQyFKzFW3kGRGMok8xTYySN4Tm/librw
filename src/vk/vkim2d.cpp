@@ -426,9 +426,11 @@ im2dOpen(void)
 	VkDescriptorBufferInfo bufferInfo;
 	bufferInfo.buffer = vk.constRing.buffer;
 	bufferInfo.offset = 0;
-	// One block's worth: a dynamic offset selects the block, and the block is
-	// the 256 bytes a descriptor may be aligned to.
-	bufferInfo.range = 256;
+	// One block's worth, and the block is the largest record a pass binds: the
+	// stock object pass needs 704 bytes (matrices, lights, material, fog), and a
+	// range smaller than the block leaves everything past it reading zeros -
+	// which looks like "unlit and untextured", not like an error.
+	bufferInfo.range = 768;
 	VkWriteDescriptorSet write;
 	memset(&write, 0, sizeof(write));
 	write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
