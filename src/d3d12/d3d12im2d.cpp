@@ -498,11 +498,14 @@ uploadVerticesRing(const void *vertices, int32 numVertices, uint32 stride,
 			       (unsigned long long)capacity);
 		}
 		d12.vertexUsed = 0;
+		d12.ringWraps++;
 	}
 	*offset = (uint32)(base + d12.vertexUsed);
 	if(d12.frameOpen && d12.vertexPtr){
 		memcpy(d12.vertexPtr + *offset, vertices, (size_t)numVertices*stride);
 		d12.vertexUsed += bytes;
+		if(d12.vertexUsed > d12.vertexPeak)
+			d12.vertexPeak = d12.vertexUsed;
 	}
 }
 

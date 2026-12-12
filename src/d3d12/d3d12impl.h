@@ -119,6 +119,8 @@ struct DeviceState
 	ID3D12Resource *vertexRing;
 	uint8 *vertexPtr;
 	uint64 vertexUsed;
+	uint64 vertexPeak;    // the most this frame used, for the ring assertion
+	uint32 ringWraps;     // times a frame's region ran out and restarted
 
 	ID3D12Resource *constRing;
 	uint8 *constPtr;

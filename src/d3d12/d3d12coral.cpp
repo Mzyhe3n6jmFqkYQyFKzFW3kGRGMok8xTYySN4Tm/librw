@@ -1896,6 +1896,24 @@ NoteDefaultDraw(void)
 	frameDefaultDraws++;
 }
 
+uint32
+VertexRingPeak(void)
+{
+	return (uint32)d12.vertexPeak;
+}
+
+uint32
+VertexRingCapacity(void)
+{
+	return (uint32)(VERTEX_RING_SIZE / NUM_BUFFERS);
+}
+
+uint32
+VertexRingWraps(void)
+{
+	return d12.ringWraps;
+}
+
 static bool32
 hdrCreateTarget(int32 width, int32 height, int32 slot,
                 ID3D12Resource **out, D3D12_CPU_DESCRIPTOR_HANDLE *rtv,
@@ -2305,10 +2323,11 @@ hdrResolve(void)
 		if(now - lastWorldLog > 1000){
 			lastWorldLog = now;
 			printf("coral world: frames %u, empty %u (first at %u), min atomics "
-			       "%u, last %u\n",
+			       "%u, last %u, ring %u/%u bytes, wraps %u\n",
 			       (uint32)d12.frameSerial, emptyFrames, firstEmptyFrame,
 			       minAtomics == 0xFFFFFFFFu ? 0u : minAtomics,
-			       lastWorldDraws + lastDefaultDraws);
+			       lastWorldDraws + lastDefaultDraws, VertexRingPeak(),
+			       VertexRingCapacity(), VertexRingWraps());
 			fflush(stdout);
 		}
 	}

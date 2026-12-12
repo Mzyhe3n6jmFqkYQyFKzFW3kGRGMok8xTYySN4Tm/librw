@@ -397,6 +397,14 @@ void hdrNoteSceneDraw(void);
 uint32 WorldDrawsThisFrame(void);
 uint32 WorldDrawsLastFrame(void);
 void NoteDefaultDraw(void);
+// The frame's vertex-ring use, in bytes: peak of the frame and the per-frame
+// capacity, and how many times a frame's region ran out and restarted. A ring
+// that wraps inside a frame puts a draw's own vertices under a draw recorded
+// earlier in the same list, which is a picture that is right in a still pose and
+// wrong while moving, so the number is printed with the world's count.
+uint32 VertexRingPeak(void);
+uint32 VertexRingCapacity(void);
+uint32 VertexRingWraps(void);
 
 bool32 objBeginAtomic(Atomic *atomic);
 void objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh);

@@ -719,6 +719,7 @@ beginFrameFor(void)
 	d12.list->RSSetScissorRects(1, &sc);
 
 	d12.vertexUsed = 0;
+	d12.vertexPeak = 0;
 	d12.constUsed = 0;
 	d12.frameSerial++;
 	d12.frameOpen = true;
