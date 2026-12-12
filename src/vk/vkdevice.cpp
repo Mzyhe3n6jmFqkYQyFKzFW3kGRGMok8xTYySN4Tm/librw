@@ -656,7 +656,8 @@ createSwapchain(void)
 			return 0;
 		vk.depthFormat = depth;
 		if(!createImage(extent.width, extent.height, vk.depthFormat, 1,
-		                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+		                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|
+		                VK_IMAGE_USAGE_SAMPLED_BIT,
 		                &vk.depth[i], &vk.depthMemory[i]))
 			return 0;
 		vk.depthViews[i] = createView(vk.depth[i], vk.depthFormat, 1,
@@ -1062,6 +1063,81 @@ ensurePassOpen(void)
 		vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	vk.haveClearColour = false;
 	vk.clearDepth = false;
+}
+
+// --- reading the window's depth ------------------------------------------
+
+static bool32 windowDepthRead;
+
+bool32
+beginWindowDepthRead(void)
+{
+	if(!vk.real || !vk.frameOpen || vk.imageIndex >= vk.imageCount)
+		return 0;
+	// The depth is an attachment of the open pass until that pass ends; a
+	// sample while it is both is the one thing this cannot do.
+	closePass();
+	VkImageMemoryBarrier b;
+	memset(&b, 0, sizeof(b));
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = vk.depth[vk.imageIndex];
+	b.subresourceRange.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+	b.subresourceRange.baseMipLevel = 0;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.baseArrayLayer = 0;
+	b.subresourceRange.layerCount = 1;
+	b.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier(vk.cmd[vk.frame],
+	                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	                     0, 0, nil, 0, nil, 1, &b);
+	windowDepthRead = 1;
+	return 1;
+}
+
+void
+endWindowDepthRead(void)
+{
+	if(!windowDepthRead)
+		return;
+	windowDepthRead = 0;
+	if(!vk.frameOpen || vk.imageIndex >= vk.imageCount)
+		return;
+	// Back to an attachment: the frame reopens its pass over what it drew and
+	// the next frame clears the depth anyway.
+	VkImageMemoryBarrier b;
+	memset(&b, 0, sizeof(b));
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = vk.depth[vk.imageIndex];
+	b.subresourceRange.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+	b.subresourceRange.baseMipLevel = 0;
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.baseArrayLayer = 0;
+	b.subresourceRange.layerCount = 1;
+	b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT|
+	                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	vkCmdPipelineBarrier(vk.cmd[vk.frame],
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+	                     0, 0, nil, 0, nil, 1, &b);
+}
+
+VkHandle
+windowDepthView(void)
+{
+	if(!vk.real || vk.imageIndex >= vk.imageCount)
+		return VK_NULL_HANDLE;
+	return (VkHandle)vk.depthViews[vk.imageIndex];
 }
 
 void

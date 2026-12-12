@@ -255,6 +255,14 @@ void onDeviceLost(int32 result);
 void ensurePassOpen(void);
 void closePass(void);
 
+// The window's depth, for a screen-space pass that reads it (Coral's AO). The
+// pass that is open has to close first: a depth image cannot be an attachment
+// and a sample in the same render pass. The caller reads windowDepthView()
+// between these two calls and the depth goes back to an attachment after.
+bool32 beginWindowDepthRead(void);
+void endWindowDepthRead(void);
+VkHandle windowDepthView(void);
+
 // Copies the image that was rendered into tightly packed BGRA rows (top-down),
 // submitting first. This is what a camera raster lock reads.
 bool32 grabBackBuffer(uint8 *dst, int32 width, int32 height);
