@@ -384,6 +384,12 @@ void objSetShadowMap(Raster *cameraTexture);
 // this backend and nowhere else.
 void objSetCasterAlpha(int32 func, uint32 ref);
 
+// Whether a raster carries an alpha channel, from the backend's own record
+// (RasterExt::hasAlpha, set when the image was created, which is also the only
+// answer for a compressed texture). The caster pass asks this instead of testing
+// the public format, because a DXT texture's mask is not in its format bits.
+bool32 objCasterHasAlpha(Raster *raster);
+
 // The window depth snapshot Coral AO reads: copied after the world and before
 // the 2D, because the object draws inside the pass whose depth is an attachment.
 void captureDepthSnapshot(void);

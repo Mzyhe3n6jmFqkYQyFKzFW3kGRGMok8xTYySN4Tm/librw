@@ -321,6 +321,15 @@ objSetCasterAlpha(int32 func, uint32 ref)
 	stateCache.alphaTestRef = ref;
 }
 
+bool32
+objCasterHasAlpha(Raster *raster)
+{
+	if(raster == nil)
+		return 0;
+	RasterExt *ext = getRasterExt(raster);
+	return ext != nil && ext->hasAlpha;
+}
+
 // --- drawing -------------------------------------------------------------
 
 static VkImageView
