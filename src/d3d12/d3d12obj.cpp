@@ -727,6 +727,9 @@ ObjPipeline::init(void)
 	this->renderCB = nil;
 }
 
+static ObjPipeline *pipes[32];
+static int32 pipeCount;
+
 ObjPipeline*
 ObjPipeline::create(void)
 {
@@ -735,7 +738,23 @@ ObjPipeline::create(void)
 	pipe->impl.instance = trampolineInstance;
 	pipe->impl.uninstance = trampolineUninstance;
 	pipe->impl.render = trampolineRender;
+	// Remember the pipelines this backend made: the shadow pass gathers every
+	// caster the game knows about, and a caster on another pipeline (a skinned
+	// ped keeps the stock skin pipe, which has its own instance data) must not be
+	// read through this backend's header layout.
+	if(pipeCount < (int32)nelem(pipes)){
+		pipes[pipeCount++] = pipe;
+	}
 	return pipe;
+}
+
+bool32
+isObjectPipeline(rw::Pipeline *pipe)
+{
+	for(int32 i = 0; i < pipeCount; i++)
+		if(pipes[i] == pipe)
+			return 1;
+	return 0;
 }
 
 ObjPipeline*

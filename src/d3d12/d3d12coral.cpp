@@ -1344,6 +1344,11 @@ shadowDrawAtomic(Atomic *atomic)
 	Geometry *geo = atomic->geometry;
 	if(geo->flags & Geometry::NATIVE)
 		return;
+	// A caster on another pipeline keeps its own instance data in its own
+	// layout; a skinned ped does, and reading it as this backend's header is a
+	// heap corruption, not a wrong shadow.
+	if(!isObjectPipeline(atomic->getPipeline()))
+		return;
 	InstanceDataHeader *header = (InstanceDataHeader*)geo->instData;
 	if(header == nil){
 		// The scene has not drawn this geometry yet, so it has no vertex
@@ -1604,22 +1609,20 @@ float ReinhardY(float x, float white)
 	return saturate(x*(1.0 + x/(white*white))/(1.0 + x));
 }
 
-// Luminance and ratio: curve Y, scale the colour by curvedY/Y, then pull any
-// channel that is still over one back toward the curved luminance instead of
-// clipping it. The ratio between the channels - the hue - survives both steps.
+// Max-channel: curve the largest channel and scale all three by the same
+// factor. The ratio between the channels - the hue and the saturation - is
+// untouched by construction, so this cannot tint the sky and the frame's mean
+// chroma stays what the LDR frame had; the price is that a saturated highlight
+// flattens a little more than a ratio-preserving desaturation would.
 float3 HueCurve(float3 c)
 {
-	float Y = dot(c, float3(0.2126, 0.7152, 0.0722));
+	float m = max(c.r, max(c.g, c.b));
 	float curved;
 	if(params.z > 1.5)
-		curved = ReinhardY(Y, params.w)/ReinhardY(1.0, params.w);
+		curved = ReinhardY(m, params.w)/ReinhardY(1.0, params.w);
 	else
-		curved = AcesY(Y)/AcesY(1.0);
-	float3 outC = c*(curved/max(Y, 1e-5));
-	float m = max(outC.r, max(outC.g, outC.b));
-	if(m > 1.0 && m > curved + 1e-5)
-		outC = curved + (outC - curved)*((1.0 - curved)/(m - curved));
-	return outC;
+		curved = AcesY(m)/AcesY(1.0);
+	return c*(curved/max(m, 1e-5));
 }
 
 // The resolve: exposure and bloom in linear light, the hue-preserving curve,

@@ -242,6 +242,8 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 
 // The D3D12 object pipeline: one vertex layout for the world and for Im3D,
 // because both fill the same Im3DVertex the Direct3D 9 path does.
+bool32 isObjectPipeline(Pipeline *pipe);
+
 class ObjPipeline : public rw::ObjPipeline
 {
 public:
