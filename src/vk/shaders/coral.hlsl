@@ -272,7 +272,10 @@ float CoralShadowFactorFar(float3 worldPos, float3 normal)
 	if(any(sc < 0.0) || any(sc > 1.0))
 		return 1.0;
 	float cosSun = saturate(dot(normal, -shadowDirection.xyz));
-	float bias = (shadowBias.x + shadowBias.y * (1.0 - cosSun)) / shadowDepth.y;
+	// The receiver's own surface spans texel / N.L metres across one map
+	// texel, so that is the depth its own compare needs. A wall nearly parallel
+	// to the light needs tens of texels; a fixed cap is what striped it.
+	float bias = (shadowBias.x + shadowBias.y / max(cosSun, 0.1)) / shadowDepth.y;
 	return lerp(1.0, CoralShadowRing(sc.xy, shadowTexel.xy, sc.z - bias),
 	            shadowDirection.w);
 }
