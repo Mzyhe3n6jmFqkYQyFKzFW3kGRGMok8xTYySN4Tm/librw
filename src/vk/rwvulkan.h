@@ -40,6 +40,8 @@ void registerPlatformPlugins(void);
 // The material effect's pipeline for this platform, registered when the driver
 // opens and put into matFXGlobals.pipelines[PLATFORM_VULKAN].
 void initMatFX(void);
+// The skin pipeline, in skinGlobals.pipelines[PLATFORM_VULKAN].
+void initSkin(void);
 
 extern Device renderdevice;
 

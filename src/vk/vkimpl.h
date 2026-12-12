@@ -283,6 +283,16 @@ bool32 stockBindMesh(Material *m, Raster *texture, Raster *env,
 // draws with, so the first frame that needs one does not compile it mid-frame.
 void objWarmPipelines(ObjProgram program);
 
+// A block of the vertex ring, 16-byte aligned, for a draw whose vertices the
+// CPU built rather than instanced (the skinned mesh does this). The buffer is
+// `vk.vertexRing`.
+uint64 vertexRingUpload(const void *data, uint64 bytes);
+
+// The engine's blend factor as Vulkan's. Shared by the object pass and the 2D
+// path, because a factor that answers differently in two places is a picture
+// that cannot be reasoned about.
+VkBlendFactor blendFactor(uint32 rw);
+
 // The material effect's shader modules, created by vkmatfx.cpp when the driver
 // opens and read here when a pipeline for PROGRAM_MATFX is built. Either may be
 // nil, which means the effect has no program yet.

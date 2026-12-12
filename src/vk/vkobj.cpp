@@ -133,7 +133,7 @@ createBuffer(uint64 size, VkBufferUsageFlags usage, VkBuffer *buffer,
 
 // --- pipelines -----------------------------------------------------------
 
-static VkBlendFactor
+VkBlendFactor
 blendFactor(uint32 rw)
 {
 	switch(rw){
@@ -664,6 +664,14 @@ ringUpload(const void *data, uint64 bytes)
 	memcpy(vk.vertexRing.ptr + offset, data, (size_t)bytes);
 	vk.vertexRing.used += bytes;
 	return offset;
+}
+
+// A block of the vertex ring for a draw whose vertices the CPU built: the
+// skinned mesh in vkskin.cpp uploads here instead of being instanced.
+uint64
+vertexRingUpload(const void *data, uint64 bytes)
+{
+	return ringUpload(data, bytes);
 }
 
 static VkPrimitiveTopology
