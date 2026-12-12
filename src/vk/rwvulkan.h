@@ -372,9 +372,34 @@ enum ObjTextureSlot
 void coralOpen(void);
 void coralClose(void);
 
+// How many draws the shaded pass has refused for want of a pipeline or a
+// descriptor set. A nonzero count is a frame whose world is drawn by nobody,
+// which otherwise only shows as a picture that is missing something.
+uint64 coralRefusedDraws(void);
+
 // The sun shadow map: a camera texture whose own depth attachment this frame's
 // depth pass wrote. Nil means the map is off and the shader reads a 1.0 depth.
 void objSetShadowMap(Raster *cameraTexture);
+
+// The depth attachment of a camera texture, read back after the frame at named
+// texture coordinates. The probe's colour copy and this image are two different
+// resources carrying one map, and a shadow factor that disagrees with the
+// picture is a question about which of the two the shader got.
+void requestDepthSamples(Raster *cameraTexture, const float *uvs, int32 count,
+                         const char *tag);
+
+// The same attachment as a 16-bit PGM file: the whole image the shaded pass
+// samples, so it can be looked at instead of summarised.
+void requestDepthImage(Raster *cameraTexture, const char *path);
+
+// The shadow caster pass's vertices go to a ring of their own. The map is
+// recorded into the frame's command buffer and read when the frame is submitted,
+// long after the world's draws have reused the frame's 2 MB vertex region; when
+// both share it, the map is drawn from the scene's vertices and reads as a lid
+// over the ground that no gather put there. `on` while the pass' batches are
+// uploaded and drawn, off afterwards; the ring resets once a frame.
+void casterVertexPass(bool32 on);
+uint64 casterRingBytes(void);
 
 // The alpha test a draw uses. The caster pass in CoralShadow draws a leaf
 // billboard through this pipeline, and without a reference the whole quad casts
@@ -384,8 +409,7 @@ void objSetShadowMap(Raster *cameraTexture);
 // this backend and nowhere else.
 void objSetCasterAlpha(int32 func, uint32 ref);
 
-// Whether a raster carries an alpha channel, from the backend's own record
-// (RasterExt::hasAlpha, set when the image was created, which is also the only
+// Whether a raster carries an alpha channel, from the backend's own record// (RasterExt::hasAlpha, set when the image was created, which is also the only
 // answer for a compressed texture). The caster pass asks this instead of testing
 // the public format, because a DXT texture's mask is not in its format bits.
 bool32 objCasterHasAlpha(Raster *raster);

@@ -1173,6 +1173,28 @@ endWindowDepthRead(void)
 // it never touches the frame's own command buffer.
 static Raster *pendingDepthReadback;
 
+// The same for the probe's own texture coordinates: the point of a cross is
+// comparing two images at two coordinates, so the readback has to be told which
+// ones. One query is in flight at a time; a run that asks twice in a frame gets
+// the second, and the log says which.
+static Raster *pendingDepthSamples;
+static float pendingSampleUv[8];
+static int32 pendingSampleCount;
+static char pendingSampleTag[16];
+// And the whole attachment, as a file: five texels say what a few values are,
+// the picture says what the map *is*.
+static Raster *pendingDepthImage;
+static char pendingDepthImagePath[512];
+
+void
+requestDepthImage(Raster *cameraTexture, const char *path)
+{
+	if(cameraTexture == nil || path == nil)
+		return;
+	pendingDepthImage = cameraTexture;
+	snprintf(pendingDepthImagePath, sizeof(pendingDepthImagePath), "%s", path);
+}
+
 void
 requestDepthReadback(Raster *cameraTexture)
 {
@@ -1180,29 +1202,57 @@ requestDepthReadback(Raster *cameraTexture)
 		pendingDepthReadback = cameraTexture;
 }
 
-// The four texels, the clear value, and the deepest a caster could be: enough to
-// say whether the attachment holds geometry at all.
-static void
-runDepthReadback(void)
+void
+requestDepthSamples(Raster *cameraTexture, const float *uvs, int32 count,
+                    const char *tag)
 {
-	Raster *raster = pendingDepthReadback;
-	pendingDepthReadback = nil;
-	if(!vk.real || raster == nil)
+	if(cameraTexture == nil || uvs == nil || count <= 0){
+		logLine("coral shadow depth request (%s) dropped: %s\n",
+		        tag ? tag : "?",
+		        cameraTexture == nil ? "no raster" : "no coordinates");
 		return;
-	RasterExt *ext = getRasterExt(raster);
-	if(ext == nil || ext->depthImage == VK_NULL_HANDLE)
-		return;
-	if(ext->depthLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
-		return;	// the pass has not finished with it
+	}
+	if(count > 4)
+		count = 4;
+	pendingDepthSamples = cameraTexture;
+	pendingSampleCount = count;
+	for(int i = 0; i < count*2; i++)
+		pendingSampleUv[i] = uvs[i];
+	snprintf(pendingSampleTag, sizeof(pendingSampleTag), "%s", tag ? tag : "?");
+	logLine("coral shadow depth request (%s) for raster %p, %d uv, ext %d\n",
+	        pendingSampleTag, (void*)cameraTexture, (int)count,
+	        getRasterExt(cameraTexture) != nil ? 1 : 0);
+}
 
+// Copies `count` depth texels to host memory and hands them back as floats. The
+// single place a depth image is read, so the four-texel probe and the
+// coordinate-query probe cannot disagree about a layout or a barrier. False
+// leaves `why` saying what stopped it: a readback that silently does nothing is
+// how the last two sessions measured a colour copy and called it the shader's
+// texture.
+static bool32
+copyDepthTexels(Raster *raster, const uint32 *xs, const uint32 *ys, uint32 count,
+                float *out, const char **why)
+{
+	if(!vk.real || raster == nil){
+		*why = "no raster";
+		return 0;
+	}
+	RasterExt *ext = getRasterExt(raster);
+	if(ext == nil || ext->depthImage == VK_NULL_HANDLE){
+		*why = "this camera texture has no depth image";
+		return 0;
+	}
+	if(ext->depthLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
+		*why = "the pass has not finished with the depth image";
+		return 0;
+	}
 	uint32 w = (uint32)ext->width, h = (uint32)ext->height;
-	if(w < 4 || h < 4)
-		return;
-	// Quarter, half, three quarters along each axis: the centre of the map and
-	// three points around it, so a map that is half empty is visible as such.
-	uint32 xs[4] = { w/4, 3*w/4, w/2, w/4 };
-	uint32 ys[4] = { h/4, h/4, h/2, 3*h/4 };
-	const uint64 bytes = 4*4;
+	if(w < 1 || h < 1){
+		*why = "the depth image is empty";
+		return 0;
+	}
+	const uint64 bytes = (uint64)count*4u;
 
 	VkBuffer staging;
 	VkDeviceMemory memory;
@@ -1212,8 +1262,10 @@ runDepthReadback(void)
 	buf.size = bytes;
 	buf.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 	buf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if(vkCreateBuffer(vk.dev, &buf, nil, &staging) != VK_SUCCESS)
-		return;
+	if(vkCreateBuffer(vk.dev, &buf, nil, &staging) != VK_SUCCESS){
+		*why = "no staging buffer";
+		return 0;
+	}
 	VkMemoryRequirements req;
 	vkGetBufferMemoryRequirements(vk.dev, staging, &req);
 	VkMemoryAllocateInfo alloc;
@@ -1225,6 +1277,130 @@ runDepthReadback(void)
 	alloc.memoryTypeIndex = type;
 	if(type == 0xFFFFFFFF || vkAllocateMemory(vk.dev, &alloc, nil, &memory) != VK_SUCCESS){
 		vkDestroyBuffer(vk.dev, staging, nil);
+		*why = "no host-visible memory";
+		return 0;
+	}
+	vkBindBufferMemory(vk.dev, staging, memory, 0);
+
+	VkCommandBufferAllocateInfo cba;
+	memset(&cba, 0, sizeof(cba));
+	cba.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	cba.commandPool = vk.uploadPool;
+	cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cba.commandBufferCount = 1;
+	VkCommandBuffer cmd;
+	if(vkAllocateCommandBuffers(vk.dev, &cba, &cmd) != VK_SUCCESS){
+		vkDestroyBuffer(vk.dev, staging, nil);
+		vkFreeMemory(vk.dev, memory, nil);
+		*why = "no command buffer";
+		return 0;
+	}
+	VkCommandBufferBeginInfo begin;
+	memset(&begin, 0, sizeof(begin));
+	begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cmd, &begin);
+	VkImageMemoryBarrier b;
+	memset(&b, 0, sizeof(b));
+	b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	b.image = (VkImage)ext->depthImage;
+	b.subresourceRange.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+	b.subresourceRange.levelCount = 1;
+	b.subresourceRange.layerCount = 1;
+	b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	VkBufferImageCopy regions[4];
+	memset(regions, 0, sizeof(regions));
+	for(uint32 i = 0; i < count; i++){
+		regions[i].bufferOffset = (VkDeviceSize)(i*4);
+		regions[i].imageSubresource.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+		regions[i].imageSubresource.layerCount = 1;
+		regions[i].imageOffset = { (int32)xs[i], (int32)ys[i], 0 };
+		regions[i].imageExtent = { 1, 1, 1 };
+	}
+	vkCmdCopyImageToBuffer(cmd, (VkImage)ext->depthImage,
+	                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, count, regions);
+	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+	b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nil, 0, nil, 1, &b);
+	vkEndCommandBuffer(cmd);
+	VkSubmitInfo submit;
+	memset(&submit, 0, sizeof(submit));
+	submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers = &cmd;
+	if(vkQueueSubmit(vk.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS){
+		vkQueueWaitIdle(vk.queue);
+		void *mapped = nil;
+		if(vkMapMemory(vk.dev, memory, 0, bytes, 0, &mapped) == VK_SUCCESS){
+			memcpy(out, mapped, (size_t)bytes);
+			vkUnmapMemory(vk.dev, memory);
+		}else
+			*why = "the copy could not be mapped";
+	}else
+		*why = "the copy was not submitted";
+	vkFreeCommandBuffers(vk.dev, vk.uploadPool, 1, &cmd);
+	vkDestroyBuffer(vk.dev, staging, nil);
+	vkFreeMemory(vk.dev, memory, nil);
+	return *why == nil ? 1 : 0;
+}
+
+// The whole depth attachment, written as a 16-bit PGM. The probe's colour image
+// and this one are two resources holding "the map"; when they disagree, a few
+// texels are not enough to say which is the picture and which is the copy, so
+// the image the shader samples can be looked at the way the colour one can.
+static void
+runDepthImage(void)
+{
+	Raster *raster = pendingDepthImage;
+	pendingDepthImage = nil;
+	if(!vk.real || raster == nil)
+		return;
+	RasterExt *ext = getRasterExt(raster);
+	if(ext == nil || ext->depthImage == VK_NULL_HANDLE || ext->depthLayout !=
+	   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL){
+		logLine("coral shadow depth image declined: %s\n",
+		        ext == nil ? "no device record" :
+		        ext->depthImage == VK_NULL_HANDLE ? "no depth image" :
+		        "the pass has not finished with it");
+		return;
+	}
+	uint32 w = (uint32)ext->width, h = (uint32)ext->height;
+	const uint64 bytes = (uint64)w*h*4u;
+
+	VkBuffer staging;
+	VkDeviceMemory memory;
+	VkBufferCreateInfo buf;
+	memset(&buf, 0, sizeof(buf));
+	buf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	buf.size = bytes;
+	buf.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	buf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if(vkCreateBuffer(vk.dev, &buf, nil, &staging) != VK_SUCCESS){
+		logLine("coral shadow depth image declined: no staging buffer\n");
+		return;
+	}
+	VkMemoryRequirements req;
+	vkGetBufferMemoryRequirements(vk.dev, staging, &req);
+	VkMemoryAllocateInfo alloc;
+	memset(&alloc, 0, sizeof(alloc));
+	alloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc.allocationSize = req.size;
+	uint32 type = findMemoryType(req.memoryTypeBits,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	alloc.memoryTypeIndex = type;
+	if(type == 0xFFFFFFFF || vkAllocateMemory(vk.dev, &alloc, nil, &memory) != VK_SUCCESS){
+		vkDestroyBuffer(vk.dev, staging, nil);
+		logLine("coral shadow depth image declined: no host-visible memory\n");
 		return;
 	}
 	vkBindBufferMemory(vk.dev, staging, memory, 0);
@@ -1261,17 +1437,13 @@ runDepthReadback(void)
 	b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 	                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nil, 0, nil, 1, &b);
-	VkBufferImageCopy regions[4];
-	memset(regions, 0, sizeof(regions));
-	for(int i = 0; i < 4; i++){
-		regions[i].bufferOffset = (VkDeviceSize)(i*4);
-		regions[i].imageSubresource.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
-		regions[i].imageSubresource.layerCount = 1;
-		regions[i].imageOffset = { (int32)xs[i], (int32)ys[i], 0 };
-		regions[i].imageExtent = { 1, 1, 1 };
-	}
+	VkBufferImageCopy region;
+	memset(&region, 0, sizeof(region));
+	region.imageSubresource.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+	region.imageSubresource.layerCount = 1;
+	region.imageExtent = { w, h, 1 };
 	vkCmdCopyImageToBuffer(cmd, (VkImage)ext->depthImage,
-	                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 4, regions);
+	                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging, 1, &region);
 	b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -1288,17 +1460,111 @@ runDepthReadback(void)
 		vkQueueWaitIdle(vk.queue);
 		void *mapped = nil;
 		if(vkMapMemory(vk.dev, memory, 0, bytes, 0, &mapped) == VK_SUCCESS){
-			float v[4];
-			memcpy(v, mapped, sizeof(v));
+			const float *depth = (const float*)mapped;
+			FILE *f = fopen(pendingDepthImagePath, "wb");
+			if(f){
+				fprintf(f, "P5\n%u %u\n65535\n", w, h);
+				float lo = 1.0f, hi = 0.0f;
+				double sum = 0.0;
+				for(uint64 i = 0; i < (uint64)w*h; i++){
+					float v = depth[i];
+					if(v < lo) lo = v;
+					if(v > hi) hi = v;
+					sum += v;
+					uint32 q = (uint32)(v*65535.0f + 0.5f);
+					if(q > 65535u) q = 65535u;
+					uint8 be[2] = { (uint8)(q >> 8), (uint8)(q & 0xFF) };
+					fwrite(be, 1, 2, f);
+				}
+				fclose(f);
+				logLine("coral shadow depth image %ux%u written to %s: stored "
+				        "%.3f..%.3f mean %.3f\n", w, h, pendingDepthImagePath,
+				        lo, hi, sum/(double)((uint64)w*h));
+			}else
+				logLine("coral shadow depth image: cannot write %s\n",
+				        pendingDepthImagePath);
 			vkUnmapMemory(vk.dev, memory);
-			logLine("shadow depth readback %ux%u from the GPU: (q, q) %.3f, "
-			        "(3q, q) %.3f, (q/2, q/2) %.3f, (q, 3q) %.3f | clear is 1.000, "
-			        "near is 0.000\n", w, h, v[0], v[1], v[2], v[3]);
 		}
 	}
 	vkFreeCommandBuffers(vk.dev, vk.uploadPool, 1, &cmd);
 	vkDestroyBuffer(vk.dev, staging, nil);
 	vkFreeMemory(vk.dev, memory, nil);
+}
+
+// The four texels, the clear value, and the deepest a caster could be: enough to
+// say whether the attachment holds geometry at all.
+static void
+runDepthReadback(void)
+{
+	Raster *raster = pendingDepthReadback;
+	pendingDepthReadback = nil;
+	if(!vk.real || raster == nil)
+		return;
+	RasterExt *ext = getRasterExt(raster);
+	if(ext == nil)
+		return;
+	uint32 w = (uint32)ext->width, h = (uint32)ext->height;
+	if(w < 4 || h < 4)
+		return;
+	// Quarter, half, three quarters along each axis: the centre of the map and
+	// three points around it, so a map that is half empty is visible as such.
+	uint32 xs[4] = { w/4, 3*w/4, w/2, w/4 };
+	uint32 ys[4] = { h/4, h/4, h/2, 3*h/4 };
+	float v[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+	const char *why = nil;
+	if(copyDepthTexels(raster, xs, ys, 4, v, &why))
+		logLine("shadow depth readback %ux%u from the GPU: (q, q) %.3f, "
+		        "(3q, q) %.3f, (q/2, q/2) %.3f, (q, 3q) %.3f | clear is 1.000, "
+		        "near is 0.000\n", w, h, v[0], v[1], v[2], v[3]);
+	else
+		logLine("shadow depth readback declined: %s\n", why ? why : "?");
+}
+
+// The probe's own coordinates, in the image the shader samples. A cross reads
+// the colour copy of each map; this says whether the depth attachment the shaded
+// pass samples holds the same surface at the same coordinate.
+static void
+runDepthSamples(void)
+{
+	Raster *raster = pendingDepthSamples;
+	pendingDepthSamples = nil;
+	int32 count = pendingSampleCount;
+	if(!vk.real || raster == nil || count <= 0)
+		return;
+	RasterExt *ext = getRasterExt(raster);
+	if(ext == nil){
+		logLine("coral shadow depth in the sampled image (%s) declined: the "
+		        "raster has no device record\n", pendingSampleTag);
+		return;
+	}
+	uint32 w = (uint32)ext->width, h = (uint32)ext->height;
+	float uv[8];
+	for(int32 i = 0; i < count*2; i++)
+		uv[i] = pendingSampleUv[i];
+	uint32 xs[4], ys[4];
+	char where[8][16];
+	for(int32 i = 0; i < count; i++){
+		float u = uv[i*2], v = uv[i*2+1];
+		bool inside = u >= 0.0f && u < 1.0f && v >= 0.0f && v < 1.0f;
+		xs[i] = inside ? (uint32)(u*(float)w) : 0;
+		ys[i] = inside ? (uint32)(v*(float)h) : 0;
+		snprintf(where[i], sizeof(where[i]), "%s", inside ? "" : "outside-box");
+	}
+	float depth[4] = { -1.0f, -1.0f, -1.0f, -1.0f };
+	const char *why = nil;
+	if(copyDepthTexels(raster, xs, ys, (uint32)count, depth, &why)){
+		if(count >= 2)
+			logLine("coral shadow depth in the sampled image (%s %ux%u): at "
+			        "uv %.4f %.4f -> %.4f%s | at uv %.4f %.4f -> %.4f%s\n",
+			        pendingSampleTag, w, h, uv[0], uv[1], depth[0], where[0],
+			        uv[2], uv[3], depth[1], where[1]);
+		else
+			logLine("coral shadow depth in the sampled image (%s %ux%u): at uv "
+			        "%.4f %.4f -> %.4f%s\n", pendingSampleTag, w, h, uv[0], uv[1],
+			        depth[0], where[0]);
+	}else
+		logLine("coral shadow depth in the sampled image (%s) declined: %s\n",
+		        pendingSampleTag, why ? why : "?");
 }
 
 void
@@ -1629,6 +1895,8 @@ present(uint32 flags)
 	if(vk.recorded)
 		captureDepthSnapshot();
 	runDepthReadback();
+	runDepthSamples();
+	runDepthImage();
 
 	// One line per frame. A frame that presents an empty picture is either a frame
 	// that submitted no world draws or one drawn against a target that was

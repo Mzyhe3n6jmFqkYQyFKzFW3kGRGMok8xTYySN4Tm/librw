@@ -106,6 +106,37 @@ blendFactor(uint32 rw)
 	return VK_BLEND_FACTOR_ONE;
 }
 
+// A Coral creation path that fails says so once, by name. A failed pipeline
+// object used for draws is silent: the world simply is not in the frame, and
+// the frame still presents with sky, water and HUD. The Direct3D 12 line spent
+// an evening on exactly that shape (a shader that failed to compile at runtime),
+// and the only defence that generalises is a line per step that can fail.
+static uint64 coralRefusals;
+
+static void
+coralFailed(const char *step, int32 result)
+{
+	static const char *said;
+	if(said == step)
+		return;
+	said = step;
+	logLine("coral open failed at %s (%d): every Coral draw is refused until it "
+	        "is fixed\n", step, result);
+}
+
+static void
+coralRefuse(const char *why)
+{
+	static const char *said;
+	coralRefusals++;
+	if(said == why)
+		return;
+	said = why;
+	logLine("coral draw refused: %s (the world is drawn by nobody)\n", why);
+}
+
+uint64 coralRefusedDraws(void) { return coralRefusals; }
+
 static VkPipeline
 createCoralPipeline(uint32 srcBlend, uint32 dstBlend, uint32 zWrite, uint32 topology)
 {
@@ -249,11 +280,17 @@ coralPipeline(uint32 topology)
 		if(coralPipes[i].srcBlend == src && coralPipes[i].dstBlend == dst &&
 		   coralPipes[i].zWrite == zWrite && coralPipes[i].topology == topology)
 			return coralPipes[i].pipeline;
-	if(numCoralPipes >= CORAL_PIPE_MAX)
+	if(numCoralPipes >= CORAL_PIPE_MAX){
+		// The table is full: this draw reuses another state's pipeline, which
+		// is a wrong picture rather than a missing one, so it says so.
+		coralRefuse("the pipeline table is full");
 		return coralPipes[0].pipeline;
+	}
 	VkPipeline pipeline = createCoralPipeline(src, dst, zWrite, topology);
-	if(pipeline == VK_NULL_HANDLE)
+	if(pipeline == VK_NULL_HANDLE){
+		coralRefuse("vkCreateGraphicsPipelines returned nothing");
 		return VK_NULL_HANDLE;
+	}
 	coralPipes[numCoralPipes].srcBlend = src;
 	coralPipes[numCoralPipes].dstBlend = dst;
 	coralPipes[numCoralPipes].zWrite = zWrite;
@@ -410,6 +447,21 @@ coralTextureSet(void)
 		RasterExt *sext = getRasterExt(shadowMapRaster);
 		if(sext && sext->depthView)
 			shadowView = (VkImageView)sext->depthView;
+		// Which image the shaded pass is actually comparing against. Once a
+		// second: a shadow map whose depth view is the dummy, an older camera's
+		// or nil is a picture that cannot be explained from the map alone.
+		static uint64 lastSaid;
+		if(framesPresented != lastSaid){
+			lastSaid = framesPresented;
+			if(framesPresented % 60 == 0)
+				logLine("coral shadow view: raster %p ext %d depthImage %p "
+				        "depthView %p layout %d -> binding %p dummy %d\n",
+				        (void*)shadowMapRaster, sext != nil ? 1 : 0,
+				        sext ? (void*)sext->depthImage : nil,
+				        sext ? (void*)sext->depthView : nil,
+				        sext ? sext->depthLayout : -1, (void*)shadowView,
+				        shadowView == dummyDepthView ? 1 : 0);
+		}
 	}
 	images[6].imageView = shadowView;
 	images[6].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -430,8 +482,10 @@ static bool32
 bindCoral(uint32 topology)
 {
 	VkPipeline pipeline = coralPipeline(topology);
-	if(pipeline == VK_NULL_HANDLE)
+	if(pipeline == VK_NULL_HANDLE){
+		coralRefuse("no pipeline for this blend and depth state");
 		return 0;
+	}
 	if(!frameLightingSet){
 		// A frame with no lighting record would read whatever was in the ring.
 		static bool32 said;
@@ -613,12 +667,12 @@ coralOpen(void)
 	info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
 	info.codeSize = coral_vs_spirv_size;
 	info.pCode = coral_vs_spirv;
-	if(vkCreateShaderModule(vk.dev, &info, nil, &coralVS) != VK_SUCCESS)
-		return;
+	VkResult r = vkCreateShaderModule(vk.dev, &info, nil, &coralVS);
+	if(r != VK_SUCCESS){ coralFailed("the vertex shader module", (int32)r); return; }
 	info.codeSize = coral_ps_spirv_size;
 	info.pCode = coral_ps_spirv;
-	if(vkCreateShaderModule(vk.dev, &info, nil, &coralPS) != VK_SUCCESS)
-		return;
+	r = vkCreateShaderModule(vk.dev, &info, nil, &coralPS);
+	if(r != VK_SUCCESS){ coralFailed("the fragment shader module", (int32)r); return; }
 
 	// Set 0: the three records, each a dynamic-offset block of the ring.
 	VkDescriptorSetLayoutBinding bindings[3];
@@ -634,9 +688,9 @@ coralOpen(void)
 	layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
 	layoutInfo.bindingCount = 3;
 	layoutInfo.pBindings = bindings;
-	if(vkCreateDescriptorSetLayout(vk.dev, &layoutInfo, nil,
-	                               &coralSetLayouts[DESC_SET_PARAMS]) != VK_SUCCESS)
-		return;
+	r = vkCreateDescriptorSetLayout(vk.dev, &layoutInfo, nil,
+	                                &coralSetLayouts[DESC_SET_PARAMS]);
+	if(r != VK_SUCCESS){ coralFailed("the record set layout", (int32)r); return; }
 
 	// Set 1: the six material maps and the sun map.
 	VkDescriptorSetLayoutBinding texBindings[8];
@@ -649,9 +703,9 @@ coralOpen(void)
 	}
 	layoutInfo.bindingCount = 8;
 	layoutInfo.pBindings = texBindings;
-	if(vkCreateDescriptorSetLayout(vk.dev, &layoutInfo, nil,
-	                               &coralSetLayouts[DESC_SET_TEXTURES]) != VK_SUCCESS)
-		return;
+	r = vkCreateDescriptorSetLayout(vk.dev, &layoutInfo, nil,
+	                                &coralSetLayouts[DESC_SET_TEXTURES]);
+	if(r != VK_SUCCESS){ coralFailed("the texture set layout", (int32)r); return; }
 
 	// Set 2: the linear and the point sampler.
 	VkDescriptorSetLayoutBinding sampBindings[2];
@@ -664,17 +718,17 @@ coralOpen(void)
 	}
 	layoutInfo.bindingCount = 2;
 	layoutInfo.pBindings = sampBindings;
-	if(vkCreateDescriptorSetLayout(vk.dev, &layoutInfo, nil,
-	                               &coralSetLayouts[DESC_SET_SAMPLERS]) != VK_SUCCESS)
-		return;
+	r = vkCreateDescriptorSetLayout(vk.dev, &layoutInfo, nil,
+	                                &coralSetLayouts[DESC_SET_SAMPLERS]);
+	if(r != VK_SUCCESS){ coralFailed("the sampler set layout", (int32)r); return; }
 
 	VkPipelineLayoutCreateInfo pipeInfo;
 	memset(&pipeInfo, 0, sizeof(pipeInfo));
 	pipeInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 	pipeInfo.setLayoutCount = 3;
 	pipeInfo.pSetLayouts = coralSetLayouts;
-	if(vkCreatePipelineLayout(vk.dev, &pipeInfo, nil, &coralLayout) != VK_SUCCESS)
-		return;
+	r = vkCreatePipelineLayout(vk.dev, &pipeInfo, nil, &coralLayout);
+	if(r != VK_SUCCESS){ coralFailed("the pipeline layout", (int32)r); return; }
 
 	VkDescriptorPoolSize sizes[2];
 	sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
@@ -687,8 +741,8 @@ coralOpen(void)
 	poolInfo.maxSets = 2;
 	poolInfo.poolSizeCount = 2;
 	poolInfo.pPoolSizes = sizes;
-	if(vkCreateDescriptorPool(vk.dev, &poolInfo, nil, &coralPool) != VK_SUCCESS)
-		return;
+	r = vkCreateDescriptorPool(vk.dev, &poolInfo, nil, &coralPool);
+	if(r != VK_SUCCESS){ coralFailed("the descriptor pool", (int32)r); return; }
 
 	VkDescriptorSetAllocateInfo alloc;
 	memset(&alloc, 0, sizeof(alloc));
@@ -696,8 +750,8 @@ coralOpen(void)
 	alloc.descriptorPool = coralPool;
 	alloc.descriptorSetCount = 1;
 	alloc.pSetLayouts = &coralSetLayouts[DESC_SET_PARAMS];
-	if(vkAllocateDescriptorSets(vk.dev, &alloc, &coralParams) != VK_SUCCESS)
-		return;
+	r = vkAllocateDescriptorSets(vk.dev, &alloc, &coralParams);
+	if(r != VK_SUCCESS){ coralFailed("the record descriptor set", (int32)r); return; }
 
 	VkDescriptorBufferInfo blocks[3];
 	memset(blocks, 0, sizeof(blocks));
@@ -737,8 +791,8 @@ coralOpen(void)
 		samplerAlloc.descriptorPool = coralPool;
 		samplerAlloc.descriptorSetCount = 1;
 		samplerAlloc.pSetLayouts = &coralSetLayouts[DESC_SET_SAMPLERS];
-		if(vkAllocateDescriptorSets(vk.dev, &samplerAlloc, &coralSamplerSets[0]) != VK_SUCCESS)
-			return;
+		r = vkAllocateDescriptorSets(vk.dev, &samplerAlloc, &coralSamplerSets[0]);
+		if(r != VK_SUCCESS){ coralFailed("the sampler descriptor set", (int32)r); return; }
 		// Binding 0 is the linear sampler every map is read with; binding 1 the
 		// point sampler the shadow ring reads its depth with. The maps are read
 		// with WRAP: the city's textures tile - a wall's coordinate runs from 0
@@ -763,8 +817,10 @@ coralOpen(void)
 		vkUpdateDescriptorSets(vk.dev, 2, write, 0, nil);
 	}
 
-	if(!createDummyTextures())
+	if(!createDummyTextures()){
+		coralFailed("the dummy white and far-depth images", 0);
 		return;
+	}
 
 	numCoralPipes = 0;
 	logLine("coral pass ready\n");

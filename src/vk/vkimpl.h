@@ -30,6 +30,15 @@ enum { NUM_BUFFERS = 2 };
 enum { MAX_SWAPCHAIN_IMAGES = 8 };
 enum { VERTEX_RING_SIZE = 4*1024*1024 };
 enum { CONST_RING_SIZE = 4*1024*1024 };
+// The shadow caster pass builds up to MAX_PASS_VERTICES of the far map plus
+// NEAR_MAX_VERTICES of the near one in a single frame - 180k vertices of 36
+// bytes, 6.5 MB - and its draws are recorded into the frame's command buffer,
+// which is only submitted at present. Sharing the 2 MB per-frame vertex region
+// with the world's own draws means the map's offsets are overwritten by the
+// scene before the frame is submitted, and the map is then drawn from the
+// scene's vertices: a lid thirty metres over the ground that no gather put
+// there. The caster pass gets a ring of its own, reset once a frame.
+enum { CASTER_RING_SIZE = 12*1024*1024 };
 enum { MAX_IM2D_VERTICES = 10000 };
 enum { MAX_IM2D_INDICES = 10000 };
 
@@ -209,6 +218,11 @@ struct DeviceState
 
 	Ring vertexRing;
 	Ring constRing;
+	// The shadow caster pass's own vertices, kept out of the frame's world ring
+	// for the reason in the CASTER_RING_SIZE comment.
+	Ring casterRing;
+	bool32 casterVertexPass;
+	uint64 casterRingOverflows;
 
 	uint64 objDrawCalls;
 

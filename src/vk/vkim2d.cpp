@@ -531,8 +531,16 @@ im2dOpen(void)
 		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vk.vertexRing.memory, &vk.vertexRing.ptr);
 	if(vk.vertexRing.buffer == VK_NULL_HANDLE)
 		return 0;
+	// The caster pass's own vertices: see CASTER_RING_SIZE. Same shape as the
+	// frame ring, three times the room, and no other draw ever writes it.
+	vk.casterRing.size = CASTER_RING_SIZE;
+	vk.casterRing.buffer = createHostBuffer(CASTER_RING_SIZE,
+		VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vk.casterRing.memory, &vk.casterRing.ptr);
+	if(vk.casterRing.buffer == VK_NULL_HANDLE)
+		return 0;
 	vk.constRing.used = 0;
 	vk.vertexRing.used = 0;
+	vk.casterRing.used = 0;
 
 	// The frame's parameters and the four samplers are written once and never
 	// reset, so they live in a pool of their own.
@@ -658,6 +666,8 @@ im2dClose(void)
 	if(vk.constRing.memory){ vkFreeMemory(vk.dev, vk.constRing.memory, nil); vk.constRing.memory = VK_NULL_HANDLE; }
 	if(vk.vertexRing.buffer){ vkDestroyBuffer(vk.dev, vk.vertexRing.buffer, nil); vk.vertexRing.buffer = VK_NULL_HANDLE; }
 	if(vk.vertexRing.memory){ vkFreeMemory(vk.dev, vk.vertexRing.memory, nil); vk.vertexRing.memory = VK_NULL_HANDLE; }
+	if(vk.casterRing.buffer){ vkDestroyBuffer(vk.dev, vk.casterRing.buffer, nil); vk.casterRing.buffer = VK_NULL_HANDLE; }
+	if(vk.casterRing.memory){ vkFreeMemory(vk.dev, vk.casterRing.memory, nil); vk.casterRing.memory = VK_NULL_HANDLE; }
 	builtValid = VK_FALSE;
 }
 
@@ -666,6 +676,7 @@ im2dNewFrame(void)
 {
 	vk.constRing.used = 0;
 	vk.vertexRing.used = 0;
+	vk.casterRing.used = 0;
 	// The pool for this in-flight slot: the fence that guarded it has passed,
 	// so the sets it handed out two frames ago are free again.
 	if(vk.framePool[vk.frame])

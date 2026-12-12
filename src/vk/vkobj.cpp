@@ -668,11 +668,45 @@ static int32 im3dNumVertices;
 static uint32 im3dOffset;
 static float im3dMatrix[16];
 static bool32 im3dValid;
+static bool32 im3dCaster; // this draw's vertices are in the caster ring
+
+// The shadow caster pass's switch: its vertices go to a ring of their own, which
+// nothing else writes, because the map is recorded into the frame's command
+// buffer and read at present - long after the world's draws have reused the
+// frame's 2 MB vertex region. With both sharing it, the map was drawn from the
+// scene's vertices and read as a lid over the street.
+void
+casterVertexPass(bool32 on)
+{
+	vk.casterVertexPass = on ? 1 : 0;
+}
+
+uint64
+casterRingBytes(void) { return vk.casterRing.used; }
 
 static uint64
 ringUpload(const void *data, uint64 bytes)
 {
 	bytes = (bytes + 15) & ~15ULL;
+	if(vk.casterVertexPass){
+		// One region for the whole frame: the far and the near map are both
+		// recorded before the frame is submitted, so neither may reset it.
+		if(vk.casterRing.used + bytes > vk.casterRing.size){
+			vk.casterRingOverflows++;
+			vk.casterRing.used = 0;
+			static bool32 said;
+			if(!said){
+				said = 1;
+				logLine("vulkan: the caster ring is full (%llu bytes); the map's "
+				        "vertices are reused and its picture is not the gather's\n",
+				        (unsigned long long)vk.casterRing.size);
+			}
+		}
+		uint64 offset = vk.casterRing.used;
+		memcpy(vk.casterRing.ptr + offset, data, (size_t)bytes);
+		vk.casterRing.used += bytes;
+		return offset;
+	}
 	// Each in-flight frame writes its own region of the ring. A single region
 	// beginning again at zero would put this frame's skinned vertices under the
 	// previous frame's draws, which still hold their offsets - and that is the
@@ -737,7 +771,8 @@ drawRingBatch(uint32 offset, int32 numVertices, PrimitiveType primType)
 		return;
 
 	VkDeviceSize byteOffset = offset;
-	vkCmdBindVertexBuffers(vk.cmd[vk.frame], 0, 1, &vk.vertexRing.buffer, &byteOffset);
+	VkBuffer ring = im3dCaster ? vk.casterRing.buffer : vk.vertexRing.buffer;
+	vkCmdBindVertexBuffers(vk.cmd[vk.frame], 0, 1, &ring, &byteOffset);
 	int32 count = vertexCountFor(primType, numVertices);
 	if(count <= 0)
 		return;
@@ -767,6 +802,7 @@ im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags)
 	if(!vk.passOpen)
 		return;
 
+	im3dCaster = vk.casterVertexPass;
 	memcpy(im3dVertices, vertices, (size_t)numVertices*sizeof(Im3DVertex));
 	im3dOffset = (uint32)ringUpload(im3dVertices, (uint64)numVertices*sizeof(Im3DVertex));
 
@@ -809,6 +845,20 @@ im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndic
 	if(numIndices > (int32)nelem(im3dExpanded))
 		return;
 	uint16 *idx = (uint16*)indices;
+	// The identity index sequence is the common case for a batch that was built
+	// in order (the caster pass builds exactly that). Expanding and re-uploading
+	// it copies the vertices a second time and, in a frame whose batches are
+	// large, doubles the ring the pass needs for no change in the draw.
+	bool32 identity = 1;
+	for(int32 i = 0; i < numIndices; i++)
+		if(idx[i] != (uint16)i) {
+			identity = 0;
+			break;
+		}
+	if(identity) {
+		drawRingBatch(im3dOffset, numIndices, primType);
+		return;
+	}
 	for(int32 i = 0; i < numIndices; i++)
 		im3dExpanded[i] = im3dVertices[idx[i]];
 	uint32 offset = (uint32)ringUpload(im3dExpanded,
