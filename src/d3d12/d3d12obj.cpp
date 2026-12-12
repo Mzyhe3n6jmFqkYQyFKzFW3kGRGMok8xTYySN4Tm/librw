@@ -228,7 +228,7 @@ createObjectPipeline(void)
 
 		pso.SampleMask = UINT_MAX;
 		pso.NumRenderTargets = 1;
-		pso.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+		pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
 		pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 		pso.SampleDesc.Count = 1;
 

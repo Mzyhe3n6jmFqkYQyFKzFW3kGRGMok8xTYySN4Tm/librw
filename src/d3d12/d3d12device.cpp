@@ -530,6 +530,7 @@ beginFrameFor(void)
 	D3D12_CPU_DESCRIPTOR_HANDLE rtv;
 	rtv.ptr = d12.rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr + (SIZE_T)idx*d12.rtvStride;
 	d12.currentRTV = rtv;
+	d12.sceneRTV = rtv;
 	D3D12_CPU_DESCRIPTOR_HANDLE dsv = d12.dsvHeap->GetCPUDescriptorHandleForHeapStart();
 	d12.list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
 
@@ -552,6 +553,11 @@ beginFrameFor(void)
 	d12.constUsed = 0;
 	d12.frameSerial++;
 	d12.frameOpen = true;
+
+	// The scene's own target: a floating point frame that the end of the frame
+	// resolves onto the backbuffer, so the scene PSOs have one format and the
+	// display encoding happens once, after everything is drawn.
+	hdrFrameBegin();
 }
 
 void
@@ -838,9 +844,12 @@ static void
 endUpdate(Camera *)
 {
 	recordCall(CALL_DEVICE_ENDUPDATE);
-	// The frame's last command: the back buffer goes to PRESENT, where the
-	// swap chain expects it. Recorded here because endUpdate is the last
-	// chance to speak to the open list; Present itself only presents.
+	// The resolve of the frame's floating point target onto the backbuffer, and
+	// the back buffer's trip to PRESENT. Both are recorded here because
+	// endUpdate is the last chance to speak to the open list; Present itself
+	// only presents.
+	if(d12.real && d12.frameOpen)
+		hdrResolve();
 	if(d12.real && d12.frameOpen && d12.swapchainValid){
 		uint32 idx = d12.backbufferIndex;
 		if(idx < NUM_BUFFERS &&
@@ -871,8 +880,9 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 		return;
 
 	// A camera that renders into its own texture gets its own target; the
-	// window's camera uses the swap chain.
-	D3D12_CPU_DESCRIPTOR_HANDLE rtv = d12.currentRTV;
+	// window's camera uses the scene target, which is the backbuffer's unless a
+	// floating point frame is running.
+	D3D12_CPU_DESCRIPTOR_HANDLE rtv = d12.sceneRTV;
 	bool onScreen = true;
 	if(cam && cam->frameBuffer && cam->frameBuffer->type == Raster::CAMERATEXTURE){
 		Raster *r = cam->frameBuffer;

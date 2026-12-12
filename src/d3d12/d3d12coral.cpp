@@ -842,7 +842,7 @@ fillCoralState(D3D12_GRAPHICS_PIPELINE_STATE_DESC &pso, bool32 additive,
 
 	pso.SampleMask = UINT_MAX;
 	pso.NumRenderTargets = 1;
-	pso.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+	pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
 	pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 	pso.SampleDesc.Count = 1;
 }
@@ -1391,10 +1391,11 @@ shadowEnd(void)
 	}
 
 	// Hand the frame's own targets back: the pass runs inside the scene
-	// camera's command list, and the draw after it is the world.
+	// camera's command list, and the draw after it is the world. The scene
+	// target is the backbuffer's unless CoralHDR is drawing the frame.
 	D3D12_CPU_DESCRIPTOR_HANDLE dsv =
 		d12.dsvHeap->GetCPUDescriptorHandleForHeapStart();
-	d12.list->OMSetRenderTargets(1, &d12.currentRTV, FALSE, &dsv);
+	d12.list->OMSetRenderTargets(1, &d12.sceneRTV, FALSE, &dsv);
 	D3D12_VIEWPORT vp;
 	vp.TopLeftX = 0.0f;
 	vp.TopLeftY = 0.0f;
@@ -1473,7 +1474,7 @@ createSkyPipeline(void)
 		D3D12_COLOR_WRITE_ENABLE_ALL;
 	pso.SampleMask = UINT_MAX;
 	pso.NumRenderTargets = 1;
-	pso.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+	pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
 	pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
 	pso.SampleDesc.Count = 1;
 	hr = d12.dev->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&d12.skyPSO));
@@ -1511,6 +1512,657 @@ skyDraw(const SkyRecord *sky)
 	d12.list->DrawInstanced(3, 1, 0, 0);
 	drawCalls++;
 	drawnTriangles++;
+}
+
+// --- the HDR resolve -------------------------------------------------------
+
+// Coral draws the scene into a floating point target and this pass resolves it
+// onto the backbuffer: exposure, the same tone curve the Direct3D 9 resolve
+// applies, an optional quarter resolution bloom, and the display encoding the
+// backbuffer expects. The backbuffer is UNORM, so the resolve is the only place
+// a linear scene becomes a display frame.
+static const char *hdrSource = R"(
+cbuffer Hdr : register(b0)
+{
+	float4 params;	// x: exposure or threshold, y: bloom or knee
+	                // z: tone map mode, w: Reinhard white
+	float4 texel;	// xy: one texel of the source
+};
+
+Texture2D hdrSrc : register(t0);
+Texture2D hdrBloom : register(t1);
+SamplerState hdrSamp : register(s0);
+
+struct VSOut
+{
+	float4 pos : SV_Position;
+	float2 uv : TEXCOORD0;
+};
+
+VSOut VSMain(uint id : SV_VertexID)
+{
+	VSOut o;
+	float2 ndc = float2((id << 1) & 2, id & 2)*2.0 - 1.0;
+	o.pos = float4(ndc, 0.0, 1.0);
+	// The texture's row 0 is the top of the frame, clip y grows upwards.
+	o.uv = float2(ndc.x*0.5 + 0.5, 0.5 - ndc.y*0.5);
+	return o;
+}
+
+float3 Aces(float3 x)
+{
+	x = max(x, 0.0);
+	return saturate((x*(2.51*x + 0.03))/(x*(2.43*x + 0.59) + 0.14));
+}
+
+float3 Reinhard(float3 x, float white)
+{
+	x = max(x, 0.0);
+	return saturate(x*(1.0 + x/(white*white))/(1.0 + x));
+}
+
+// Quarter sized: four taps, then everything over the threshold with the soft
+// knee the Direct3D 9 pass uses.
+float4 PSBright(VSOut i) : SV_Target
+{
+	float3 c = hdrSrc.Sample(hdrSamp, i.uv + texel.xy*float2(-1.0, -1.0)).rgb;
+	c += hdrSrc.Sample(hdrSamp, i.uv + texel.xy*float2( 1.0, -1.0)).rgb;
+	c += hdrSrc.Sample(hdrSamp, i.uv + texel.xy*float2(-1.0,  1.0)).rgb;
+	c += hdrSrc.Sample(hdrSamp, i.uv + texel.xy*float2( 1.0,  1.0)).rgb;
+	c *= 0.25;
+	float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+	float soft = saturate((l - params.x + params.y) / (2.0*params.y + 0.0001));
+	float keep = max(l - params.x, soft*soft*params.y*0.5);
+	return float4(c*keep/max(l, 0.0001), 1.0);
+}
+
+// Separable five tap blur, one axis per draw.
+float4 PSBlur(VSOut i) : SV_Target
+{
+	float3 c = hdrSrc.Sample(hdrSamp, i.uv).rgb*0.4;
+	c += (hdrSrc.Sample(hdrSamp, i.uv + texel.xy).rgb +
+	      hdrSrc.Sample(hdrSamp, i.uv - texel.xy).rgb)*0.25;
+	c += (hdrSrc.Sample(hdrSamp, i.uv + texel.xy*2.0).rgb +
+	      hdrSrc.Sample(hdrSamp, i.uv - texel.xy*2.0).rgb)*0.05;
+	return float4(c, 1.0);
+}
+
+// The resolve: exposure and bloom in linear light, the curve divided by its own
+// value at one so what the game drew as white stays white, then the display
+// encoding. Without the last line the frame is a linear scene shown on a
+// display-encoded buffer, which reads as a much darker picture. A tone of -1 is
+// the copy the LDR frame takes: the scene already holds display values, so it
+// is passed through untouched.
+float4 PSTone(VSOut i) : SV_Target
+{
+	float3 c = hdrSrc.Sample(hdrSamp, i.uv).rgb*params.x +
+	           hdrBloom.Sample(hdrSamp, i.uv).rgb*params.y;
+	if(params.z < -0.5)
+		return float4(saturate(c), 1.0);
+	float3 aces = Aces(c)/Aces(1.0);
+	float3 reinhard = Reinhard(c, params.w)/Reinhard(1.0, params.w);
+	float3 curve = lerp(aces, reinhard, step(1.5, params.z));
+	curve = lerp(saturate(c), curve, step(0.5, params.z));
+	return float4(pow(saturate(curve), 1.0/2.2), 1.0);
+}
+)";
+
+struct HdrState
+{
+	ID3D12Resource *scene;
+	ID3D12Resource *bloom[2];
+	int32 sceneState;
+	int32 bloomState[2];
+	int32 width, height, bloomWidth, bloomHeight;
+	D3D12_CPU_DESCRIPTOR_HANDLE sceneRTV;
+	D3D12_CPU_DESCRIPTOR_HANDLE bloomRTV[2];
+	uint32 sceneSrv, bloomSrv[2];
+	ID3D12DescriptorHeap *rtvHeap;
+	ID3D12RootSignature *root;
+	ID3D12PipelineState *bright, *blur, *tone;
+	bool32 inScene;
+	// What the game asked the resolve for this frame. With no scene open these
+	// are the copy an LDR frame takes.
+	float exposure, bloomStrength, reinhardWhite;
+	int32 toneMap;
+	bool32 haveParams;
+};
+static HdrState hdr;
+
+static bool32
+hdrCreateTarget(int32 width, int32 height, int32 slot,
+                ID3D12Resource **out, D3D12_CPU_DESCRIPTOR_HANDLE *rtv,
+                uint32 *srv)
+{
+	D3D12_HEAP_PROPERTIES heap;
+	memset(&heap, 0, sizeof(heap));
+	heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+	D3D12_RESOURCE_DESC desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+	desc.Width = width;
+	desc.Height = height;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+	desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+	D3D12_CLEAR_VALUE clear;
+	memset(&clear, 0, sizeof(clear));
+	clear.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	clear.Color[0] = 0.0f;
+	clear.Color[1] = 0.0f;
+	clear.Color[2] = 0.0f;
+	clear.Color[3] = 1.0f;
+
+	HRESULT hr = d12.dev->CreateCommittedResource(
+		&heap, D3D12_HEAP_FLAG_NONE, &desc,
+		D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(out));
+	if(FAILED(hr)){
+		printf("d3d12: hdr target %dx%d failed: 0x%08x\n", width, height,
+		       (unsigned)hr);
+		return 0;
+	}
+
+	rtv->ptr = hdr.rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr +
+	           (SIZE_T)slot*d12.dev->GetDescriptorHandleIncrementSize(
+	                   D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+	d12.dev->CreateRenderTargetView(*out, nil, *rtv);
+
+	if(*srv == 0xFFFFFFFF)
+		*srv = allocSrvSlot();
+	D3D12_SHADER_RESOURCE_VIEW_DESC view;
+	memset(&view, 0, sizeof(view));
+	view.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+	view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+	view.Texture2D.MipLevels = 1;
+	d12.dev->CreateShaderResourceView(*out, &view, srvCpu(*srv));
+	return 1;
+}
+
+static void
+hdrReleaseTargets(void)
+{
+	if(hdr.scene){ hdr.scene->Release(); hdr.scene = nil; }
+	if(hdr.bloom[0]){ hdr.bloom[0]->Release(); hdr.bloom[0] = nil; }
+	if(hdr.bloom[1]){ hdr.bloom[1]->Release(); hdr.bloom[1] = nil; }
+	hdr.width = hdr.height = 0;
+}
+
+static bool32
+hdrEnsureTargets(void)
+{
+	if(hdr.width == d12.width && hdr.height == d12.height && hdr.scene)
+		return 1;
+	hdrReleaseTargets();
+
+	if(hdr.rtvHeap == nil){
+		D3D12_DESCRIPTOR_HEAP_DESC desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+		desc.NumDescriptors = 3;
+		if(FAILED(d12.dev->CreateDescriptorHeap(&desc,
+		                                        IID_PPV_ARGS(&hdr.rtvHeap))))
+			return 0;
+	}
+	if(!hdrCreateTarget(d12.width, d12.height, 0, &hdr.scene,
+	                    &hdr.sceneRTV, &hdr.sceneSrv))
+		return 0;
+	hdr.bloomWidth = d12.width/4 > 0 ? d12.width/4 : 1;
+	hdr.bloomHeight = d12.height/4 > 0 ? d12.height/4 : 1;
+	if(!hdrCreateTarget(hdr.bloomWidth, hdr.bloomHeight, 1, &hdr.bloom[0],
+	                    &hdr.bloomRTV[0], &hdr.bloomSrv[0]))
+		return 0;
+	if(!hdrCreateTarget(hdr.bloomWidth, hdr.bloomHeight, 2, &hdr.bloom[1],
+	                    &hdr.bloomRTV[1], &hdr.bloomSrv[1]))
+		return 0;
+	hdr.sceneState = hdr.bloomState[0] = hdr.bloomState[1] =
+		(int32)D3D12_RESOURCE_STATE_RENDER_TARGET;
+	hdr.width = d12.width;
+	hdr.height = d12.height;
+	hdr.inScene = 0;
+	hdr.haveParams = 0;
+	return 1;
+}
+
+static bool32
+hdrCreatePipeline(void)
+{
+	if(hdr.tone)
+		return 1;
+
+	if(hdr.root == nil){
+		D3D12_ROOT_PARAMETER params[3];
+		memset(params, 0, sizeof(params));
+		params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+		params[0].Constants.ShaderRegister = 0;
+		params[0].Constants.Num32BitValues = 8;
+		params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+		D3D12_DESCRIPTOR_RANGE ranges[2];
+		memset(ranges, 0, sizeof(ranges));
+		for(int32 i = 0; i < 2; i++){
+			ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+			ranges[i].NumDescriptors = 1;
+			ranges[i].BaseShaderRegister = i;
+			ranges[i].OffsetInDescriptorsFromTableStart = 0;
+			params[1+i].ParameterType =
+				D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+			params[1+i].DescriptorTable.NumDescriptorRanges = 1;
+			params[1+i].DescriptorTable.pDescriptorRanges = &ranges[i];
+			params[1+i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+		}
+
+		D3D12_STATIC_SAMPLER_DESC sampler;
+		memset(&sampler, 0, sizeof(sampler));
+		sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+		sampler.AddressU = sampler.AddressV = sampler.AddressW =
+			D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+		sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		sampler.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+		sampler.MaxLOD = D3D12_FLOAT32_MAX;
+		sampler.ShaderRegister = 0;
+		sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+		D3D12_ROOT_SIGNATURE_DESC desc;
+		memset(&desc, 0, sizeof(desc));
+		desc.NumParameters = 3;
+		desc.pParameters = params;
+		desc.NumStaticSamplers = 1;
+		desc.pStaticSamplers = &sampler;
+		desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+		ID3DBlob *sig = nil;
+		if(FAILED(D3D12SerializeRootSignature(&desc,
+		                                      D3D_ROOT_SIGNATURE_VERSION_1,
+		                                      &sig, nil)))
+			return 0;
+		HRESULT hr = d12.dev->CreateRootSignature(0, sig->GetBufferPointer(),
+		                                          sig->GetBufferSize(),
+		                                          IID_PPV_ARGS(&hdr.root));
+		sig->Release();
+		if(FAILED(hr))
+			return 0;
+	}
+
+	ID3DBlob *vs = nil, *bright = nil, *blur = nil, *tone = nil;
+	if(!compile(hdrSource, "coralHDR.hlsl", "VSMain", "vs_5_1", &vs))
+		return 0;
+	if(!compile(hdrSource, "coralHDR.hlsl", "PSBright", "ps_5_1", &bright) ||
+	   !compile(hdrSource, "coralHDR.hlsl", "PSBlur", "ps_5_1", &blur) ||
+	   !compile(hdrSource, "coralHDR.hlsl", "PSTone", "ps_5_1", &tone)){
+		if(bright) bright->Release();
+		if(blur) blur->Release();
+		if(tone) tone->Release();
+		vs->Release();
+		return 0;
+	}
+
+	struct { ID3DBlob *ps; DXGI_FORMAT format; ID3D12PipelineState **out; }
+	states[3] = {
+		{ bright, DXGI_FORMAT_R16G16B16A16_FLOAT, &hdr.bright },
+		{ blur, DXGI_FORMAT_R16G16B16A16_FLOAT, &hdr.blur },
+		{ tone, DXGI_FORMAT_B8G8R8A8_UNORM, &hdr.tone },
+	};
+	for(int i = 0; i < 3; i++){
+		D3D12_GRAPHICS_PIPELINE_STATE_DESC pso;
+		memset(&pso, 0, sizeof(pso));
+		pso.pRootSignature = hdr.root;
+		pso.VS.pShaderBytecode = vs->GetBufferPointer();
+		pso.VS.BytecodeLength = vs->GetBufferSize();
+		pso.PS.pShaderBytecode = states[i].ps->GetBufferPointer();
+		pso.PS.BytecodeLength = states[i].ps->GetBufferSize();
+		pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+		pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+		pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+		pso.RasterizerState.DepthClipEnable = FALSE;
+		pso.DepthStencilState.DepthEnable = FALSE;
+		pso.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+		pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+		pso.BlendState.RenderTarget[0].BlendEnable = FALSE;
+		pso.BlendState.RenderTarget[0].RenderTargetWriteMask =
+			D3D12_COLOR_WRITE_ENABLE_ALL;
+		pso.SampleMask = UINT_MAX;
+		pso.NumRenderTargets = 1;
+		pso.RTVFormats[0] = states[i].format;
+		pso.SampleDesc.Count = 1;
+		if(FAILED(d12.dev->CreateGraphicsPipelineState(&pso,
+		                                               IID_PPV_ARGS(states[i].out)))){
+			vs->Release();
+			bright->Release();
+			blur->Release();
+			tone->Release();
+			return 0;
+		}
+	}
+	vs->Release();
+	bright->Release();
+	blur->Release();
+	tone->Release();
+	return 1;
+}
+
+static void
+hdrBarrier(ID3D12Resource *resource, int32 *state, D3D12_RESOURCE_STATES after)
+{
+	if(*state == (int32)after)
+		return;
+	D3D12_RESOURCE_BARRIER b;
+	memset(&b, 0, sizeof(b));
+	b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	b.Transition.pResource = resource;
+	b.Transition.Subresource = 0;
+	b.Transition.StateBefore = (D3D12_RESOURCE_STATES)*state;
+	b.Transition.StateAfter = after;
+	d12.list->ResourceBarrier(1, &b);
+	*state = (int32)after;
+}
+
+// The scene target is the frame's own target now, for every frame: the scene
+// PSOs are built for one format, and a switchable backbuffer/float target would
+// need every one of them twice. An LDR frame is the same target resolved with a
+// copy, an HDR frame with the tone curve.
+bool32
+hdrFrameBegin(void)
+{
+	if(!d12.real || !d12.frameOpen || !d12.swapchainValid)
+		return 0;
+	if(!hdrEnsureTargets() || !hdrCreatePipeline())
+		return 0;
+
+	hdrBarrier(hdr.scene, &hdr.sceneState,
+	           D3D12_RESOURCE_STATE_RENDER_TARGET);
+	D3D12_CPU_DESCRIPTOR_HANDLE dsv =
+		d12.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+	d12.list->OMSetRenderTargets(1, &hdr.sceneRTV, FALSE, &dsv);
+	const FLOAT black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	d12.list->ClearRenderTargetView(hdr.sceneRTV, black, 0, nil);
+	D3D12_VIEWPORT vp;
+	vp.TopLeftX = 0.0f;
+	vp.TopLeftY = 0.0f;
+	vp.Width = (float)d12.width;
+	vp.Height = (float)d12.height;
+	vp.MinDepth = 0.0f;
+	vp.MaxDepth = 1.0f;
+	d12.list->RSSetViewports(1, &vp);
+	D3D12_RECT sc;
+	sc.left = 0;
+	sc.top = 0;
+	sc.right = d12.width;
+	sc.bottom = d12.height;
+	d12.list->RSSetScissorRects(1, &sc);
+	d12.sceneRTV = hdr.sceneRTV;
+	hdr.inScene = 1;
+	hdr.haveParams = 0;
+	hdr.exposure = 1.0f;
+	hdr.bloomStrength = 0.0f;
+	hdr.toneMap = -1;
+	hdr.reinhardWhite = 2.0f;
+	return 1;
+}
+
+bool32
+hdrBeginScene(void)
+{
+	// The target is bound at frame begin; the game's call is kept because it is
+	// the frame's marker in the game code, and answers whether a float frame is
+	// running.
+	return hdr.inScene;
+}
+
+static void
+hdrFullscreen(ID3D12PipelineState *pso, D3D12_CPU_DESCRIPTOR_HANDLE target,
+              uint32 width, uint32 height, const float *params,
+              uint32 srcSrv, uint32 bloomSrv)
+{
+	d12.list->OMSetRenderTargets(1, &target, FALSE, nil);
+	D3D12_VIEWPORT vp;
+	vp.TopLeftX = 0.0f;
+	vp.TopLeftY = 0.0f;
+	vp.Width = (float)width;
+	vp.Height = (float)height;
+	vp.MinDepth = 0.0f;
+	vp.MaxDepth = 1.0f;
+	d12.list->RSSetViewports(1, &vp);
+	D3D12_RECT sc;
+	sc.left = 0;
+	sc.top = 0;
+	sc.right = width;
+	sc.bottom = height;
+	d12.list->RSSetScissorRects(1, &sc);
+
+	d12.list->SetGraphicsRootSignature(hdr.root);
+	d12.list->SetPipelineState(pso);
+	d12.list->SetGraphicsRoot32BitConstants(0, 8, params, 0);
+	d12.list->SetGraphicsRootDescriptorTable(1, srvGpu(srcSrv));
+	d12.list->SetGraphicsRootDescriptorTable(2, srvGpu(bloomSrv));
+	d12.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	d12.list->DrawInstanced(3, 1, 0, 0);
+	drawCalls++;
+	drawnTriangles++;
+}
+
+void
+hdrEndScene(float exposure, float bloom, int32 toneMap, float reinhardWhite)
+{
+	// The numbers only: the resolve runs at the end of the frame, after the HUD,
+	// because everything drawn this frame goes through the same curve.
+	hdr.exposure = exposure;
+	hdr.bloomStrength = bloom;
+	hdr.toneMap = toneMap;
+	hdr.reinhardWhite = reinhardWhite;
+	hdr.haveParams = 1;
+}
+
+// Called by the device just before the frame is presented: bloom, then the tone
+// curve (or the copy an LDR frame takes) onto the backbuffer.
+void
+hdrResolve(void)
+{
+	if(!d12.real || !d12.frameOpen || !hdr.inScene || hdr.scene == nil)
+		return;
+	hdr.inScene = 0;
+
+	uint32 black = whiteSrvSlot();
+	float px = 1.0f/(float)hdr.bloomWidth;
+	float py = 1.0f/(float)hdr.bloomHeight;
+	float brightParams[8] = { 0.8f, 0.2f, 0.0f, 0.0f, px, py, 0.0f, 0.0f };
+	float bloom = hdr.haveParams ? hdr.bloomStrength : 0.0f;
+
+	if(bloom > 0.0f){
+		hdrBarrier(hdr.scene, &hdr.sceneState,
+		           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		hdrBarrier(hdr.bloom[0], &hdr.bloomState[0],
+		           D3D12_RESOURCE_STATE_RENDER_TARGET);
+		hdrFullscreen(hdr.bright, hdr.bloomRTV[0], hdr.bloomWidth,
+		              hdr.bloomHeight, brightParams, hdr.sceneSrv, black);
+
+		hdrBarrier(hdr.bloom[0], &hdr.bloomState[0],
+		           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		hdrBarrier(hdr.bloom[1], &hdr.bloomState[1],
+		           D3D12_RESOURCE_STATE_RENDER_TARGET);
+		float blurX[8] = { 0, 0, 0, 0, px, 0.0f, 0, 0 };
+		hdrFullscreen(hdr.blur, hdr.bloomRTV[1], hdr.bloomWidth,
+		              hdr.bloomHeight, blurX, hdr.bloomSrv[0], black);
+
+		hdrBarrier(hdr.bloom[1], &hdr.bloomState[1],
+		           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+		hdrBarrier(hdr.bloom[0], &hdr.bloomState[0],
+		           D3D12_RESOURCE_STATE_RENDER_TARGET);
+		float blurY[8] = { 0, 0, 0, 0, 0.0f, py, 0, 0 };
+		hdrFullscreen(hdr.blur, hdr.bloomRTV[0], hdr.bloomWidth,
+		              hdr.bloomHeight, blurY, hdr.bloomSrv[1], black);
+
+		hdrBarrier(hdr.bloom[0], &hdr.bloomState[0],
+		           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+	}else
+		hdrBarrier(hdr.scene, &hdr.sceneState,
+		           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+	float toneParams[8] = { hdr.haveParams ? hdr.exposure : 1.0f,
+	                       bloom > 0.0f ? bloom : 0.0f,
+	                       hdr.haveParams ? (float)hdr.toneMap : -1.0f,
+	                       hdr.reinhardWhite,
+	                       1.0f/(float)hdr.width, 1.0f/(float)hdr.height,
+	                       0.0f, 0.0f };
+	hdrFullscreen(hdr.tone, d12.currentRTV, d12.width, d12.height, toneParams,
+	              hdr.sceneSrv, bloom > 0.0f ? hdr.bloomSrv[0] : black);
+
+	d12.sceneRTV = d12.currentRTV;
+}
+
+bool32
+hdrActive(void)
+{
+	return hdr.inScene ? 1 : 0;
+}
+
+// IEEE half to float, for the HDR audit line: the scene target is
+// R16G16B16A16_FLOAT and the peak is what says the frame really was HDR.
+static float
+halfToFloat(uint16 h)
+{
+	uint32 sign = (h >> 15) & 1;
+	uint32 exp = (h >> 10) & 0x1F;
+	uint32 mant = h & 0x3FF;
+	float v;
+	if(exp == 0)
+		v = mant ? ldexpf((float)mant, -24) : 0.0f;
+	else if(exp == 31)
+		v = mant ? 0.0f : 65504.0f;
+	else
+		v = ldexpf((float)(mant | 0x400), (int)exp - 25);
+	return sign ? -v : v;
+}
+
+// The scene target's peak and mean, read back once at close. This is the number
+// that separates "a float target" from "an LDR frame in a float box": a scene
+// that never passes 1.0 has no range for a tone curve to shape.
+static void
+hdrDump(void)
+{
+	if(!d12.real || hdr.scene == nil || hdr.width <= 0 || hdr.height <= 0)
+		return;
+	flushGpu();
+
+	int32 w = hdr.width, h = hdr.height;
+	uint64 rowPitch = (uint64)w*8;
+	uint64 bytes = rowPitch*h;
+
+	ID3D12Resource *readback = nil;
+	D3D12_HEAP_PROPERTIES heap;
+	memset(&heap, 0, sizeof(heap));
+	heap.Type = D3D12_HEAP_TYPE_READBACK;
+	D3D12_RESOURCE_DESC desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+	desc.Width = bytes;
+	desc.Height = 1;
+	desc.DepthOrArraySize = 1;
+	desc.MipLevels = 1;
+	desc.SampleDesc.Count = 1;
+	desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+	if(FAILED(d12.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+	                                           &desc,
+	                                           D3D12_RESOURCE_STATE_COPY_DEST,
+	                                           nil, IID_PPV_ARGS(&readback))))
+		return;
+
+	ID3D12CommandAllocator *alloc = nil;
+	ID3D12GraphicsCommandList *list = nil;
+	if(FAILED(d12.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+	                                          IID_PPV_ARGS(&alloc))) ||
+	   FAILED(d12.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+	                                     alloc, nil, IID_PPV_ARGS(&list)))){
+		if(alloc)
+			alloc->Release();
+		readback->Release();
+		return;
+	}
+
+	// The frame's list is closed and executed first, so the copy is its own
+	// list and the scene target is in whatever state the last frame left it.
+	flushGpu();
+
+	D3D12_TEXTURE_COPY_LOCATION dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.pResource = readback;
+	dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+	dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	dst.PlacedFootprint.Footprint.Width = w;
+	dst.PlacedFootprint.Footprint.Height = h;
+	dst.PlacedFootprint.Footprint.Depth = 1;
+	dst.PlacedFootprint.Footprint.RowPitch = (UINT)rowPitch;
+	D3D12_TEXTURE_COPY_LOCATION src;
+	memset(&src, 0, sizeof(src));
+	src.pResource = hdr.scene;
+	src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+	src.SubresourceIndex = 0;
+
+	D3D12_RESOURCE_BARRIER b;
+	memset(&b, 0, sizeof(b));
+	b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+	b.Transition.pResource = hdr.scene;
+	b.Transition.Subresource = 0;
+	b.Transition.StateBefore = (D3D12_RESOURCE_STATES)hdr.sceneState;
+	b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	list->ResourceBarrier(1, &b);
+	list->CopyTextureRegion(&dst, 0, 0, 0, &src, nil);
+	b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+	b.Transition.StateAfter = (D3D12_RESOURCE_STATES)hdr.sceneState;
+	list->ResourceBarrier(1, &b);
+	list->Close();
+	ID3D12CommandList *lists[1] = { list };
+	d12.queue->ExecuteCommandLists(1, lists);
+	d12.fenceCounter++;
+	d12.queue->Signal(d12.fence, d12.fenceCounter);
+	if(d12.fence->GetCompletedValue() < d12.fenceCounter){
+		d12.fence->SetEventOnCompletion(d12.fenceCounter, d12.fenceEvent);
+		WaitForSingleObject(d12.fenceEvent, 8000);
+	}
+
+	FILE *f = fopen("d3d12-device.txt", "a");
+	if(f){
+		float peak = 0.0f, peakChan = 0.0f, worldPeak = 0.0f;
+		double sum = 0.0;
+		uint32 count = 0;
+		uint8 *pixels = nil;
+		if(SUCCEEDED(readback->Map(0, nil, (void**)&pixels))){
+			for(int32 y = 0; y < h; y += 4){
+				uint16 *row = (uint16*)(pixels + (size_t)y*rowPitch);
+				for(int32 x = 0; x < w; x += 4){
+					float r = halfToFloat(row[x*4+0]);
+					float g = halfToFloat(row[x*4+1]);
+					float b = halfToFloat(row[x*4+2]);
+					float lum = 0.2126f*r + 0.7152f*g + 0.0722f*b;
+					if(lum > peak) peak = lum;
+					if(r > peakChan) peakChan = r;
+					if(g > peakChan) peakChan = g;
+					if(b > peakChan) peakChan = b;
+					// The world crop: the HUD and the radar are drawn into the
+					// target as display values and would cap the peak at one.
+					if(y > h/4 && y < h*4/5 && x > w/6 && x < w*11/12 &&
+					   lum > worldPeak)
+						worldPeak = lum;
+					sum += lum;
+					count++;
+				}
+			}
+			readback->Unmap(0, nil);
+		}
+		fprintf(f, "hdr scene: %dx%d RGBA16F, peak luminance %.3f, peak "
+		        "channel %.3f, world peak %.3f, mean %.3f\n", w, h, peak,
+		        peakChan, worldPeak, count ? (float)(sum/count) : 0.0f);
+		fclose(f);
+	}
+
+	list->Release();
+	alloc->Release();
+	readback->Release();
 }
 
 // --- open/close ------------------------------------------------------------
@@ -1648,12 +2300,16 @@ coralOpen(void)
 	havePendingFrame = 0;
 	for(int32 i = 0; i < OBJTEX_COUNT; i++)
 		textureSlots[i] = 0;
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.sceneSrv = 0xFFFFFFFF;
+	hdr.bloomSrv[0] = hdr.bloomSrv[1] = 0xFFFFFFFF;
 }
 
 void
 coralClose(void)
 {
 	shadowDump();
+	hdrDump();
 	if(d12.coralPSO){ d12.coralPSO->Release(); d12.coralPSO = nil; }
 	if(d12.coralPSOAdd){ d12.coralPSOAdd->Release(); d12.coralPSOAdd = nil; }
 	if(d12.coralPSOAlphaNoZ){
@@ -1676,6 +2332,21 @@ coralClose(void)
 	if(d12.skyRoot){ d12.skyRoot->Release(); d12.skyRoot = nil; }
 	d12.coralReady = 0;
 	d12.shadowReady = 0;
+	hdrReleaseTargets();
+	if(hdr.bright){ hdr.bright->Release(); hdr.bright = nil; }
+	if(hdr.blur){ hdr.blur->Release(); hdr.blur = nil; }
+	if(hdr.tone){ hdr.tone->Release(); hdr.tone = nil; }
+	if(hdr.root){ hdr.root->Release(); hdr.root = nil; }
+	if(hdr.rtvHeap){ hdr.rtvHeap->Release(); hdr.rtvHeap = nil; }
+	if(hdr.sceneSrv != 0xFFFFFFFF){
+		freeSrvSlot(hdr.sceneSrv);
+		hdr.sceneSrv = 0xFFFFFFFF;
+	}
+	for(int32 i = 0; i < 2; i++)
+		if(hdr.bloomSrv[i] != 0xFFFFFFFF){
+			freeSrvSlot(hdr.bloomSrv[i]);
+			hdr.bloomSrv[i] = 0xFFFFFFFF;
+		}
 }
 
 }

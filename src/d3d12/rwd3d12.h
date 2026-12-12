@@ -384,6 +384,21 @@ struct SkyRecord
 };
 void skyDraw(const SkyRecord *sky);
 
+// --- Coral's HDR frame -----------------------------------------------------
+//
+// The scene is drawn into a floating point target and resolved onto the
+// backbuffer at the end of the frame: exposure, Coral's tone curve, an optional
+// quarter resolution bloom, and the display encoding the backbuffer expects.
+// Begin after the camera update (that is the call that binds the frame's own
+// target); end before the camera update ends. When no scene is open both calls
+// do nothing.
+bool32 hdrBeginScene(void);
+void hdrEndScene(float exposure, float bloom, int32 toneMap,
+	float reinhardWhite);
+// True between the two calls, for a caller that wants to know where the frame
+// is going.
+bool32 hdrActive(void);
+
 // Draws one instance header with the world matrix, for the game's renderer.
 void renderAtomic(Atomic *atomic);
 

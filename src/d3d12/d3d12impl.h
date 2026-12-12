@@ -48,6 +48,10 @@ struct DeviceState
 	uint32 rtvNext;
 	ID3D12Resource *depth;
 	ID3D12DescriptorHeap *dsvHeap;
+	// The target the scene is drawing into. It is the backbuffer's RTV unless
+	// CoralHDR is on, in which case it is the floating point scene target; the
+	// shadow pass restores this one when it is done, not the backbuffer.
+	D3D12_CPU_DESCRIPTOR_HANDLE sceneRTV;
 
 	ID3D12Fence *fence;
 	HANDLE fenceEvent;
@@ -231,6 +235,13 @@ ID3D12Resource *whiteTextureResource(void);
 void coralOpen(void);
 void coralClose(void);
 uint32 shadowSrvSlot(void);
+
+// Coral's HDR frame: the scene goes into a floating point target and is
+// resolved onto the backbuffer with an exposure, a tone curve and a bloom. The
+// device binds the target at frame begin and resolves it just before present;
+// the game only publishes the numbers through the public header.
+bool32 hdrFrameBegin(void);
+void hdrResolve(void);
 void im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
 void im3dRenderPrimitive(PrimitiveType primType);
 void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);
