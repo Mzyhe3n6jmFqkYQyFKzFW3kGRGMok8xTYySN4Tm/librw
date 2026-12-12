@@ -271,13 +271,23 @@ float CoralShadowDepth(float2 uv)
 	return shadowMap.SampleLevel(sampPoint, uv, 0);
 }
 
-// Taps in a ring, turned per pixel. The width of the ring is the penumbra's:
-// crisp where the receiver and its blocker meet, wider as the gap between them
-// grows. A fixed ring is one softness everywhere, which is what makes a shadow
-// map read as a decal rather than as light.
-float CoralShadowRing(float2 uv, float2 texel, float depth, float spread)
+// Interleaved gradient noise: a per-pixel angle from the pixel coordinate, no
+// texture and no neighbour. The ring's own geometry is what draws a visible
+// stencil into a shadow's penumbra, and rotating it per pixel is what stops it
+// being one. The old hash was a sine of the uv, which at these scales put whole
+// blocks of pixels on the same angle.
+float CoralShadowAngle(float2 px)
 {
-	float ang = frac(sin(dot(uv, float2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+	return 6.2831853 * frac(52.9829189 *
+	                        frac(dot(px, float2(0.06711056, 0.00583715))));
+}
+
+// Taps in a ring, turned per pixel, over a width that is the penumbra's: crisp
+// where the receiver and its blocker meet, wider as the gap grows. The taps are
+// averaged, not voted, so the edge is a gradient and not a step.
+float CoralShadowRing(float2 uv, float2 texel, float depth, float spread,
+                      float ang)
+{
 	float lit = 0.0;
 	[unroll] for(int i = 0; i < 8; i++){
 		float a = ang + (float)i * 0.78539816;
@@ -287,7 +297,7 @@ float CoralShadowRing(float2 uv, float2 texel, float depth, float spread)
 	return lit * 0.125;
 }
 
-float CoralShadowFactorFar(float3 worldPos, float3 normal)
+float CoralShadowFactorFar(float3 worldPos, float3 normal, float2 px)
 {
 	if(shadowTexel.w < 0.5)
 		return 1.0;
@@ -302,33 +312,39 @@ float CoralShadowFactorFar(float3 worldPos, float3 normal)
 		return 1.0;
 	// The receiver's own depth spans texelWorld / N.L light-axis metres across
 	// one texel, so that is the bias its own gradient needs; the floor keeps a
-	// surface edge-on to the sun from asking for an unbounded one.
+	// surface edge-on to the sun from asking for an unbounded one. It is capped
+	// at two texels: an uncapped slope term on the ground is peter-panning, and
+	// a car's shadow lifting off its tyres reads as a decal, not as light.
 	float cosSun = saturate(dot(normal, -shadowDirection.xyz));
-	float bias = (shadowBias.x + shadowBias.y / max(cosSun, 0.1)) / shadowDepth.y;
+	float slope = min(shadowBias.y / max(cosSun, 0.1), 2.0 * shadowBias.y);
+	float bias = (shadowBias.x + slope) / shadowDepth.y;
 	float receiver = sc.z - bias;
 
-	// How far the nearest blocker is from the receiver: a penumbra grows with
-	// that gap, so a wheel's contact is a hard edge and the top of a wall's
-	// shadow is a hand's width of softness. Four taps find the blocker; the
-	// ring then spans the gap's own width, floored at a texel and a half.
-	float blocker = 1.0;
+	// The penumbra's width comes from every blocker search tap, averaged, not
+	// from the nearest one: a binary "found a blocker" makes the width jump
+	// between neighbours, and the jump is the contour band a large shadow shows.
+	float gapSum = 0.0;
 	[unroll] for(int i = 0; i < 4; i++){
 		float a = 0.78539816 * 2.0 * (float)i + 0.4;
-		blocker = min(blocker,
-		              CoralShadowDepth(sc.xy + float2(cos(a), sin(a)) *
-		                               shadowTexel.xy * 1.5));
+		float d = CoralShadowDepth(sc.xy + float2(cos(a), sin(a)) *
+		                           shadowTexel.xy * 1.5);
+		gapSum += max(receiver - d, 0.0);
 	}
-	float gap = max(receiver - blocker, 0.0) * shadowDepth.y;
-	float penumbra = min(gap * 0.12, 1.5);
-	float spread = 1.5 + penumbra * (1.0 / texelWorld);
+	// Smoothed across the zero crossing, so a receiver at the contact does not
+	// snap from a hard edge to a soft one between two pixels, and slow.
+	float gap = gapSum * 0.25;
+	gap = gap * smoothstep(0.0, 0.02, gap);
+	float penumbra = clamp(gap * shadowDepth.y * 0.12, 0.0, 1.2);
+	float spread = clamp(1.5 + penumbra / texelWorld, 1.5, 12.0);
 
-	return lerp(1.0, CoralShadowRing(sc.xy, shadowTexel.xy, receiver, spread),
+	return lerp(1.0, CoralShadowRing(sc.xy, shadowTexel.xy, receiver, spread,
+	                                 CoralShadowAngle(px)),
 	            shadowDirection.w);
 }
 
-float CoralShadowFactor(float3 worldPos, float3 normal)
+float CoralShadowFactor(float3 worldPos, float3 normal, float2 px)
 {
-	return CoralShadowFactorFar(worldPos, normal);
+	return CoralShadowFactorFar(worldPos, normal, px);
 }
 
 float4 PSMain(VSOut input) : SV_Target
@@ -413,7 +429,7 @@ float4 PSMain(VSOut input) : SV_Target
 	float3 receiver = input.worldPos;
 	if(derived < 0.5)
 		receiver -= float3(0.0, 0.0, OBJECT_LIFT);
-	float shadow = saturate(CoralShadowFactor(receiver, N));
+	float shadow = saturate(CoralShadowFactor(receiver, N, input.pos.xy));
 
 	float3 color;
 	float displaySpace = 0.0;
