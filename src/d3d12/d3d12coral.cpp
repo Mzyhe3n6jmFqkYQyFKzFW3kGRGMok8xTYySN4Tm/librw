@@ -322,7 +322,11 @@ float CoralShadowFactorFar(float3 worldPos, float3 normal, float2 px)
 	// surface edge-on to the sun from asking for an unbounded one. It is capped
 	// at two texels: an uncapped slope term on the ground is peter-panning, and
 	// a car's shadow lifting off its tyres reads as a decal, not as light.
-	float cosSun = saturate(dot(normal, -shadowDirection.xyz));
+	// cosSun is the one computed above, at the normal step: it is the same dot
+	// product, and declaring it again here is what stopped the whole shader
+	// compiling (HLSL X3003), which costs the world's pipeline and therefore the
+	// world - while the sky, the water and the HUD, which have their own
+	// pipelines, still draw.
 	float slope = min(shadowBias.y / max(cosSun, 0.1), 2.0 * shadowBias.y);
 	float bias = (shadowBias.x + slope) / shadowDepth.y;
 	// And the receiver's own depth across one screen pixel: fwidth is exactly
@@ -753,6 +757,15 @@ compile(const char *source, const char *name, const char *entry,
 	if(FAILED(hr)){
 		printf("d3d12: %s %s failed to compile: %s\n", name, entry,
 		       errors ? (const char*)errors->GetBufferPointer() : "(no message)");
+		{
+			FILE *f = fopen("d3d12-device.txt", "a");
+			if(f){
+				fprintf(f, "shader %s %s failed: %s\n", name, entry,
+				        errors ? (const char*)errors->GetBufferPointer()
+				               : "(no message)");
+				fclose(f);
+			}
+		}
 		if(errors)
 			errors->Release();
 		return 0;
@@ -910,8 +923,10 @@ createCoralPipeline(void)
 {
 	if(d12.coralReady)
 		return 1;
-	if(!createCoralRoot())
+	if(!createCoralRoot()){
+		printf("d3d12: coral root signature failed\n");
 		return 0;
+	}
 
 	ID3DBlob *vs = nil, *ps = nil;
 	if(!compile(coralSource, "coral.hlsl", "VSMain", "vs_5_1", &vs))
@@ -967,6 +982,10 @@ createCoralPipeline(void)
 	vs->Release();
 	ps->Release();
 	d12.coralReady = 1;
+	{
+		FILE *f = fopen("d3d12-device.txt", "a");
+		if(f){ fprintf(f, "coral object pipeline ready\n"); fclose(f); }
+	}
 	return 1;
 }
 
@@ -1834,6 +1853,11 @@ static HdrState hdr;
 // that must stay zero; the first two say whether a frame opened twice.
 static uint32 hdrBegins, hdrResolves;
 static uint64 hdrResolveErrors;  // validation errors the resolve's own draws made
+// The acceptance number: a scene frame that drew nothing has no world, and one
+// such frame in a run fails the run. `minAtomics` is the floor the run actually
+// reached, so the two together say "no empty frame" and how much room there was.
+static uint32 emptyFrames, minAtomics = 0xFFFFFFFFu;
+static uint32 firstEmptyFrame;   // 0 = none
 
 static void
 CheckSceneTarget(void)
@@ -2231,6 +2255,13 @@ hdrResolve(void)
 	d3d12ReportValidation();
 	uint64 sceneErrors = validationErrors;
 
+	if(lastWorldDraws + lastDefaultDraws == 0){
+		emptyFrames++;
+		if(firstEmptyFrame == 0)
+			firstEmptyFrame = (uint32)d12.frameSerial;
+	}else if(lastWorldDraws + lastDefaultDraws < minAtomics)
+		minAtomics = lastWorldDraws + lastDefaultDraws;
+
 	// Once a second: the frame's own numbers. `begins` and `resolves` are one
 	// each per healthy frame; `outside` is a scene draw that the resolve had
 	// already moved to the backbuffer, and any non-zero value there is a frame
@@ -2263,6 +2294,22 @@ hdrResolve(void)
 			seenSceneErrors = sceneErrors;
 			seenTotal = validationErrors;
 			lastLog = now;
+		}
+	}
+
+	// The world's own line, once a second: the run's empty-frame count and the
+	// lowest object count any frame reached. A run is accepted on `empty 0`.
+	{
+		static uint32 lastWorldLog;
+		uint32 now = (uint32)GetTickCount64();
+		if(now - lastWorldLog > 1000){
+			lastWorldLog = now;
+			printf("coral world: frames %u, empty %u (first at %u), min atomics "
+			       "%u, last %u\n",
+			       (uint32)d12.frameSerial, emptyFrames, firstEmptyFrame,
+			       minAtomics == 0xFFFFFFFFu ? 0u : minAtomics,
+			       lastWorldDraws + lastDefaultDraws);
+			fflush(stdout);
 		}
 	}
 
