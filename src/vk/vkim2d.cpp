@@ -38,22 +38,42 @@ static VkImageView whiteView;
 static VkFormat builtFormat;
 static bool32 builtValid;
 
-enum { NUM_TOPOLOGIES = 6 };
-
-struct TopologyPipe
+// The 2D path's pipeline is its state: Vulkan 1.0 has no dynamic blend and no
+// dynamic depth, so the blend factors, the depth test and the depth write are
+// all part of the pipeline. A frame asks for a handful of combinations and the
+// cache builds a handful of pipelines.
+//
+// Two of those combinations are not decoration. The radar's disc is cut by an
+// Im2D draw with SRCBLEND ZERO, DESTBLEND ONE and the depth write on: no colour
+// is written, the corners get the near depth, and the map tiles drawn after it
+// are depth-tested against that. With no depth on this path the mask did
+// nothing and the map bled out of the ring as a square.
+struct Im2DKey
 {
-	VkPrimitiveTopology topology;
-	VkPipeline opaque;
-	VkPipeline additive;
+	uint32 topology;
+	uint32 srcBlend;
+	uint32 dstBlend;
+	uint32 zTest;
+	uint32 zWrite;
 };
 
-static TopologyPipe pipes[NUM_TOPOLOGIES] = {
-	{ VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,  VK_NULL_HANDLE, VK_NULL_HANDLE },
-	{ VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_NULL_HANDLE, VK_NULL_HANDLE },
-	{ VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,   VK_NULL_HANDLE, VK_NULL_HANDLE },
-	{ VK_PRIMITIVE_TOPOLOGY_LINE_LIST,      VK_NULL_HANDLE, VK_NULL_HANDLE },
-	{ VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,     VK_NULL_HANDLE, VK_NULL_HANDLE },
-	{ VK_PRIMITIVE_TOPOLOGY_POINT_LIST,     VK_NULL_HANDLE, VK_NULL_HANDLE },
+enum { IM2D_PIPE_MAX = 48 };
+
+static Im2DKey pipeKeys[IM2D_PIPE_MAX];
+static VkPipeline pipeCache[IM2D_PIPE_MAX];
+static uint32 numIm2DPipes;
+
+enum { NUM_TOPOLOGIES = 6 };
+
+// The topologies the 2D path is asked for, in the order the key's topology
+// field stores them.
+static VkPrimitiveTopology topologyTable[NUM_TOPOLOGIES] = {
+	VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+	VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+	VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
+	VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+	VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+	VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
 };
 
 static VkBuffer
@@ -182,8 +202,10 @@ createSamplers(void)
 }
 
 static VkPipeline
-createPipelineFor(VkPrimitiveTopology topology, bool32 additive)
+createPipelineFor(const Im2DKey *key)
 {
+	VkPrimitiveTopology topology = topologyTable[key->topology];
+
 	VkPipelineShaderStageCreateInfo stages[2];
 	memset(stages, 0, sizeof(stages));
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -255,27 +277,32 @@ createPipelineFor(VkPrimitiveTopology topology, bool32 additive)
 	VkPipelineDepthStencilStateCreateInfo depth;
 	memset(&depth, 0, sizeof(depth));
 	depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-	depth.depthTestEnable = VK_FALSE;
-	depth.depthWriteEnable = VK_FALSE;
-	depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+	// A depth write needs the test enabled, which is what Direct3D 9 does too:
+	// its device switches ZENABLE on and the function to ALWAYS when a caller
+	// asks to write depth without testing (setDepthWrite in d3ddevice.cpp).
+	// Without this the radar's mask - no test, write on - writes nothing, and
+	// the map bleeds out of its ring as a square.
+	depth.depthTestEnable = (key->zTest || key->zWrite) ? VK_TRUE : VK_FALSE;
+	depth.depthWriteEnable = key->zWrite ? VK_TRUE : VK_FALSE;
+	// The test is less-or-equal, as Direct3D 9's is, and the radar's disc shows
+	// why: the mask is drawn at NearScreenZ and the map's tiles at
+	// NearScreenZ + 0.0001f, so the tiles are rejected where the mask wrote
+	// while the ring, drawn at NearScreenZ, is not. A stricter test cuts the
+	// ring too.
+	depth.depthCompareOp = key->zTest ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_ALWAYS;
 	depth.stencilTestEnable = VK_FALSE;
 
 	VkPipelineColorBlendAttachmentState blend;
 	memset(&blend, 0, sizeof(blend));
 	blend.blendEnable = VK_TRUE;
-	if(additive){
-		blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-		blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-		blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-	}else{
-		// Source alpha over the destination, which is what every 2D draw in the
-		// game asks for. A draw that wants another blend still gets this one.
-		blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-		blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-		blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-		blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-	}
+	blend.srcColorBlendFactor = blendFactor(key->srcBlend);
+	blend.dstColorBlendFactor = blendFactor(key->dstBlend);
+	// Alpha factors follow the colour ones, as they do on Direct3D 9 where one
+	// pair drives both unless separate alpha blending is asked for. ZERO/ONE is
+	// therefore "no colour and no alpha", which is what makes the radar's mask
+	// a depth-only draw.
+	blend.srcAlphaBlendFactor = blendFactor(key->srcBlend);
+	blend.dstAlphaBlendFactor = blendFactor(key->dstBlend);
 	blend.colorBlendOp = VK_BLEND_OP_ADD;
 	blend.alphaBlendOp = VK_BLEND_OP_ADD;
 	blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT|
@@ -321,22 +348,75 @@ createPipelineFor(VkPrimitiveTopology topology, bool32 additive)
 	return pipeline;
 }
 
+static VkPipeline
+pipelineFor(VkPrimitiveTopology topology, uint32 srcBlend, uint32 dstBlend,
+            uint32 zTest, uint32 zWrite)
+{
+	Im2DKey key;
+	key.topology = 0;
+	for(uint32 i = 0; i < NUM_TOPOLOGIES; i++)
+		if(topologyTable[i] == topology)
+			key.topology = i;
+	key.srcBlend = srcBlend;
+	key.dstBlend = dstBlend;
+	key.zTest = zTest ? 1 : 0;
+	key.zWrite = zWrite ? 1 : 0;
+
+	for(uint32 i = 0; i < numIm2DPipes; i++)
+		if(pipeKeys[i].topology == key.topology &&
+		   pipeKeys[i].srcBlend == key.srcBlend &&
+		   pipeKeys[i].dstBlend == key.dstBlend &&
+		   pipeKeys[i].zTest == key.zTest &&
+		   pipeKeys[i].zWrite == key.zWrite)
+			return pipeCache[i];
+
+	if(numIm2DPipes >= IM2D_PIPE_MAX){
+		static bool32 said;
+		if(!said){
+			said = 1;
+			printf("vulkan: the 2D pipeline cache is full (%d)\n", IM2D_PIPE_MAX);
+		}
+		return VK_NULL_HANDLE;
+	}
+	VkPipeline pipeline = createPipelineFor(&key);
+	if(pipeline == VK_NULL_HANDLE)
+		return VK_NULL_HANDLE;
+	pipeKeys[numIm2DPipes] = key;
+	pipeCache[numIm2DPipes] = pipeline;
+	numIm2DPipes++;
+	return pipeline;
+}
+
 static bool32
 createPipelines(void)
 {
 	if(vk.im2dVS == VK_NULL_HANDLE || vk.im2dPS == VK_NULL_HANDLE)
 		return 0;
+	numIm2DPipes = 0;
+	// The states a frame actually asks for, built here so the first radar or
+	// the first faded sprite does not compile a pipeline mid-frame: replace
+	// (ONE/ZERO), source alpha over inverse, additive, the radar's depth-only
+	// mask (ZERO/ONE, no depth test but the write on) and the multiply that
+	// Neo's reflection mask uses (ZERO/SRC_COLOR).
+	static const uint32 states[][4] = {
+		{ BLENDONE, BLENDZERO, 0, 0 },
+		{ BLENDSRCALPHA, BLENDINVSRCALPHA, 0, 0 },
+		{ BLENDONE, BLENDONE, 0, 0 },
+		{ BLENDSRCALPHA, BLENDINVSRCALPHA, 1, 0 },
+		{ BLENDZERO, BLENDONE, 0, 1 },
+		{ BLENDZERO, BLENDSRCCOLOR, 0, 0 },
+	};
 	for(uint32 i = 0; i < NUM_TOPOLOGIES; i++){
 		// A point list needs the shader to write PointSize, and HLSL has no
 		// such output: Vulkan reports it as a pipeline error, so the point
 		// topology is left unbuilt rather than built wrongly. Nothing in the
 		// 2D path draws points; the object pass has its own pipeline.
-		if(pipes[i].topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
+		if(topologyTable[i] == VK_PRIMITIVE_TOPOLOGY_POINT_LIST)
 			continue;
-		pipes[i].opaque = createPipelineFor(pipes[i].topology, 0);
-		pipes[i].additive = createPipelineFor(pipes[i].topology, 1);
-		if(pipes[i].opaque == VK_NULL_HANDLE)
-			return 0;
+		for(uint32 s = 0; s < nelem(states); s++)
+			if(pipelineFor(topologyTable[i], states[s][0], states[s][1],
+			               states[s][2], states[s][3]) == VK_NULL_HANDLE)
+				return 0;
 	}
 	return 1;
 }
@@ -344,10 +424,13 @@ createPipelines(void)
 static void
 destroyPipelines(void)
 {
-	for(uint32 i = 0; i < NUM_TOPOLOGIES; i++){
-		if(pipes[i].opaque){ vkDestroyPipeline(vk.dev, pipes[i].opaque, nil); pipes[i].opaque = VK_NULL_HANDLE; }
-		if(pipes[i].additive){ vkDestroyPipeline(vk.dev, pipes[i].additive, nil); pipes[i].additive = VK_NULL_HANDLE; }
+	for(uint32 i = 0; i < numIm2DPipes; i++){
+		if(pipeCache[i]){
+			vkDestroyPipeline(vk.dev, pipeCache[i], nil);
+			pipeCache[i] = VK_NULL_HANDLE;
+		}
 	}
+	numIm2DPipes = 0;
 }
 
 static bool32
@@ -829,8 +912,11 @@ im2dDraw(PrimitiveType primType, const void *vertices, int32 numVertices,
 	setConstants(constOffset);
 
 	uint32 topology = topologyOf(primType);
-	bool32 additive = stateCache.srcBlend == BLENDONE && stateCache.destBlend == BLENDONE;
-	VkPipeline pipeline = additive ? pipes[topology].additive : pipes[topology].opaque;
+	VkPipeline pipeline = pipelineFor(topologyTable[topology],
+	                                  (uint32)stateCache.srcBlend,
+	                                  (uint32)stateCache.destBlend,
+	                                  stateCache.zTest != 0,
+	                                  stateCache.zWrite != 0);
 	if(pipeline == VK_NULL_HANDLE)
 		return;
 
