@@ -349,6 +349,20 @@ struct TexDictionary;
 
 struct Texture
 {
+	// The numbering is what the values are, not how often they appear: WRAP is
+	// 1, so "!= 1 is clamp" or "> 2 is wrap" reads the engine's own default
+	// (WRAP) as the opposite and clamps every tiling surface. Write the name,
+	// or compare against CLAMP/BORDER by name - two separate Vulkan bugs were
+	// this number read backwards, one in the sampler table and one in Coral's
+	// own sampler choice.
+	enum Addressing {
+		WRAP = 1,
+		MIRROR,
+		CLAMP,
+		BORDER
+	};
+	// FilterMode is the same trap: NEAREST is 1, so "any filter set" is not
+	// "linear".
 	enum FilterMode {
 		NEAREST = 1,
 		LINEAR,
@@ -356,12 +370,6 @@ struct Texture
 		MIPLINEAR,
 		LINEARMIPNEAREST,	// mipmap interpolated
 		LINEARMIPLINEAR
-	};
-	enum Addressing {
-		WRAP = 1,
-		MIRROR,
-		CLAMP,
-		BORDER
 	};
 
 	PLUGINBASE

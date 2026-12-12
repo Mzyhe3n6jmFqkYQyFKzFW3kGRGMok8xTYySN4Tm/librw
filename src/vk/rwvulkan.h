@@ -234,6 +234,7 @@ struct RasterExt
 	VkHandle depthImage;
 	VkHandle depthView;
 	VkHandle depthMemory;
+	int32 depthLayout;	// the depth image's layout, for sampling it as a map
 	uint32 passGeneration;
 };
 extern int32 rasterNativeOffset;
@@ -370,6 +371,10 @@ enum ObjTextureSlot
 // The game calls this from Coral::CreatePipes and the close from DestroyPipes.
 void coralOpen(void);
 void coralClose(void);
+
+// The sun shadow map: a camera texture whose own depth attachment this frame's
+// depth pass wrote. Nil means the map is off and the shader reads a 1.0 depth.
+void objSetShadowMap(Raster *cameraTexture);
 
 void objSetFrameLighting(const ObjFrameLighting *lighting);
 void objSetMaterial(const ObjMaterial *material);

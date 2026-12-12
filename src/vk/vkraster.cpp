@@ -48,6 +48,7 @@ createNativeRaster(void *object, int32, int32)
 	RasterExt *ext = getRasterExt((Raster*)object);
 	memset(ext, 0, sizeof(*ext));
 	ext->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	ext->depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	return object;
 }
 
@@ -108,6 +109,7 @@ copyNativeRaster(void *dst, void *src, int32, int32)
 	d->depthImage = VK_NULL_HANDLE;
 	d->depthView = VK_NULL_HANDLE;
 	d->depthMemory = VK_NULL_HANDLE;
+	d->depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	d->passGeneration = 0;
 	return dst;
 }

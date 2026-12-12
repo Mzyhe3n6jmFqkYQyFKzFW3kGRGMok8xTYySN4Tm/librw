@@ -921,8 +921,12 @@ ensureOffscreenTarget(Raster *raster)
 		ext->depthMemory = VK_NULL_HANDLE;
 	}
 
+	// The depth attachment is also the sun shadow map when this camera is
+	// CoralShadow's light camera: the pass writes depth, and the lit pass
+	// samples it as a depth texture, so the image is a sampled one too.
 	if(!createImage((uint32)ext->width, (uint32)ext->height, vk.depthFormat, 1,
-	                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+	                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|
+	                VK_IMAGE_USAGE_SAMPLED_BIT,
 	                (VkImage*)&ext->depthImage, (VkDeviceMemory*)&ext->depthMemory))
 		return 0;
 	ext->depthView = (VkHandle)createView((VkImage)ext->depthImage, vk.depthFormat, 1,
@@ -949,6 +953,7 @@ ensureOffscreenTarget(Raster *raster)
 	ext->passGeneration = vk.passGeneration;
 	// A fresh image is in UNDEFINED; the pass's first use transitions it.
 	ext->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	ext->depthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	return 1;
 }
 
@@ -1068,10 +1073,36 @@ closePass(void)
 	vk.passOpen = false;
 	if(vk.passTarget == DeviceState::TARGET_OFFSCREEN && vk.passRaster){
 		// The pass handed its colour out in SHADER_READ_ONLY_OPTIMAL, which is
-		// where the reflection is sampled from.
+		// where the reflection is sampled from. Its depth is the sun shadow map
+		// when this camera is the light camera, so that too becomes a readable
+		// image: the pass ended it in DEPTH_STENCIL_ATTACHMENT_OPTIMAL, and a
+		// sample of it needs a barrier of its own.
 		RasterExt *ext = getRasterExt(vk.passRaster);
-		if(ext)
+		if(ext){
 			ext->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			if(ext->depthImage){
+				VkImageMemoryBarrier b;
+				memset(&b, 0, sizeof(b));
+				b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+				b.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+				b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				b.image = (VkImage)ext->depthImage;
+				b.subresourceRange.aspectMask = (VkImageAspectFlags)aspectFor(vk.depthFormat);
+				b.subresourceRange.baseMipLevel = 0;
+				b.subresourceRange.levelCount = 1;
+				b.subresourceRange.baseArrayLayer = 0;
+				b.subresourceRange.layerCount = 1;
+				b.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+				b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				vkCmdPipelineBarrier(vk.cmd[vk.frame],
+				                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+				                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				                     0, 0, nil, 0, nil, 1, &b);
+				ext->depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			}
+		}
 	}else{
 		// Present needs the swap chain image in PRESENT_SRC_KHR, which cannot be
 		// a reopen's initial layout: it is recorded at the end of the frame.

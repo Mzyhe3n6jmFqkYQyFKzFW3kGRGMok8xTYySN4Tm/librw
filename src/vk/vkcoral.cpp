@@ -60,6 +60,10 @@ static ObjFrameLighting frameLighting;
 static bool32 frameLightingSet;
 static ObjMaterial material;
 static Raster *textures[OBJTEX_COUNT];
+// The sun shadow map: a camera texture whose depth attachment the light pass
+// wrote. Nil until CoralShadow has rendered one, and the shader's strength is
+// zero until it says it has.
+static Raster *shadowMapRaster;
 
 // The atomic being drawn: its transform and its world matrix, cbuffer b0.
 struct CoralObject
@@ -299,6 +303,12 @@ objSetTexture(int32 slot, Raster *raster)
 		textures[slot] = raster;
 }
 
+void
+objSetShadowMap(Raster *cameraTexture)
+{
+	shadowMapRaster = cameraTexture;
+}
+
 // --- drawing -------------------------------------------------------------
 
 static VkImageView
@@ -347,9 +357,16 @@ coralTextureSet(void)
 		writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 		writes[i].pImageInfo = &images[i];
 	}
-	// The sun map's binding, until the map exists: a 1x1 depth that is always
-	// "nothing in front", with the strength in shadowDirection.w at zero.
-	images[6].imageView = dummyDepthView;
+	// The sun map's binding: the light camera's own depth attachment, which
+	// this frame's pass wrote. Until there is one, a 1x1 depth that reads 1.0 -
+	// and the shader's strength is zero anyway, so it never reads it.
+	VkImageView shadowView = dummyDepthView;
+	if(shadowMapRaster){
+		RasterExt *sext = getRasterExt(shadowMapRaster);
+		if(sext && sext->depthView)
+			shadowView = (VkImageView)sext->depthView;
+	}
+	images[6].imageView = shadowView;
 	images[6].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	writes[6] = writes[0];
 	writes[6].dstBinding = 6;
