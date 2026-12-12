@@ -1251,9 +1251,17 @@ clearCamera(Camera *cam, RGBA *col, uint32 mode)
 }
 
 static void
-showRaster(Raster *, uint32 flags)
+showRaster(Raster *raster, uint32 flags)
 {
 	recordCall(CALL_DEVICE_SHOWRASTER);
+	// Only the window's camera owns the swap chain. Presenting anything else
+	// would put a frame on screen from the middle of another camera's pass -
+	// an off-screen reflection camera's picture, for one - and the frame that
+	// was being built would be submitted before it is finished. A camera
+	// texture is read as a texture when its pass ends, and a raster that is
+	// still being drawn into has nothing to show yet.
+	if(raster != nil && raster->type != Raster::CAMERA)
+		return;
 	present(flags);
 }
 
