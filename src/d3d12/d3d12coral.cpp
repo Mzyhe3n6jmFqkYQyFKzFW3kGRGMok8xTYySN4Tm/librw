@@ -554,18 +554,18 @@ float4 VSMain(VSIn i) : SV_Position
 	// The same three dot products the pixel shader samples with, so the map and
 	// the receivers cannot disagree about where a point lands.
 	//
-	// The matrix gives u and v in [0,1] and the light axis in [0,1]; the raster
-	// needs clip space, and D3D12's is the plain one: column u is x_ndc = 2u-1,
-	// row v is y_ndc = 1-2v (v = 0 is the top row, ndc +1), and the rasteriser
-	// stores (z_clip+1)/2, so the depth is z_ndc = 2d-1. Mirroring u and v here
-	// as well would turn the whole map half a turn - a shadow on the wrong side
-	// of its caster - and writing the depth row straight in stored (d+1)/2,
-	// which is greater than every receiver's d: nothing was ever in shadow.
+	// u and v are mapped to clip space: column u is x_ndc = 2u-1 and row v is
+	// y_ndc = 1-2v (v = 0 is the top row, ndc +1). The depth row is written
+	// straight in, because Direct3D's clip z is [0, w] and not [-1, 1]: the
+	// viewport maps it to [0,1] unchanged, which is the same [0,1] the shader
+	// compares against. Mapping it to [-1,1] as well clips every receiver past
+	// the middle of the box and stores 2d-1 for the rest - the ground at d 0.5
+	// stored 0 and every pixel compared as shadowed.
 	float4 p = mul(world, float4(i.pos, 1.0));
 	float4 q = float4(p.xyz, 1.0);
 	return float4(2.0*dot(shadowRow0, q) - 1.0,
 	              1.0 - 2.0*dot(shadowRow1, q),
-	              2.0*dot(shadowRow2, q) - 1.0,
+	              dot(shadowRow2, q),
 	              1.0);
 }
 )";
@@ -1313,6 +1313,19 @@ shadowBegin(int32 resolution, const float rows[12])
 			       rows[0], rows[1], rows[2], rows[3],
 			       rows[4], rows[5], rows[6], rows[7],
 			       rows[8], rows[9], rows[10], rows[11]);
+			// A receiver's coordinates for the ground under the camera, so the
+			// numbers the shader computes can be read against the map's own
+			// distribution in the dump at close.
+			Camera *cam = (Camera*)engine->currentCamera;
+			if(cam != nil && cam->getFrame() != nil){
+				V3d g = cam->getFrame()->getLTM()->pos;
+				g.z -= 1.0f;
+				float u = rows[0]*g.x + rows[1]*g.y + rows[2]*g.z + rows[3];
+				float v = rows[4]*g.x + rows[5]*g.y + rows[6]*g.z + rows[7];
+				float d = rows[8]*g.x + rows[9]*g.y + rows[10]*g.z + rows[11];
+				printf("d3d12 shadow probe: ground %.2f %.2f %.2f -> "
+				       "u %.4f v %.4f d %.4f\n", g.x, g.y, g.z, u, v, d);
+			}
 		}
 	}
 	if(!d12.frameOpen)
