@@ -334,8 +334,14 @@ float CoralShadowFactorFar(float3 worldPos, float3 normal, float2 px)
 	// snap from a hard edge to a soft one between two pixels, and slow.
 	float gap = gapSum * 0.25;
 	gap = gap * smoothstep(0.0, 0.02, gap);
-	float penumbra = clamp(gap * shadowDepth.y * 0.12, 0.0, 1.2);
-	float spread = clamp(1.5 + penumbra / texelWorld, 1.5, 12.0);
+	float gapMetres = gap * shadowDepth.y;
+	float penumbra = clamp(gapMetres * 0.12, 0.0, 1.2);
+	// The floor is not a constant: at the contact the ring is one texel, which
+	// is the narrowest an eight-tap ring can be, and it widens to a texel and a
+	// half within the first two metres of blocker distance. A constant floor is
+	// what kept the tyre's contact a hand's width off the rubber.
+	float base = 1.0 + saturate(gapMetres * 0.5);
+	float spread = clamp(base + penumbra / texelWorld, 1.0, 12.0);
 
 	return lerp(1.0, CoralShadowRing(sc.xy, shadowTexel.xy, receiver, spread,
 	                                 CoralShadowAngle(px)),
