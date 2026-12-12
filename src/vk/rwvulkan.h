@@ -411,6 +411,13 @@ uint64 casterRingOverflows(void);
 void objSetAlphaCut(bool32 on);
 bool32 objAlphaCutEnabled(void);
 
+// Whether a cut-out reads its mask at mip level 0. A leaf mask minified to a 4x4
+// mip is nearly all alpha 0.5, so an alpha test over it turns the whole card into
+// a uniform dark fringe at range - the user's "hard black outline", seen at a
+// distance. On is the fix; off reproduces it, so one launch photographs both.
+void objSetAlphaMips(bool32 on);
+bool32 objAlphaMipsEnabled(void);
+
 // The alpha test a draw uses. The caster pass in CoralShadow draws a leaf
 // billboard through this pipeline, and without a reference the whole quad casts
 // a lid instead of a leaf, so the pass needs to say what the reference is.

@@ -681,9 +681,9 @@ casterVertexPass(bool32 on)
 	vk.casterVertexPass = on ? 1 : 0;
 }
 
-// The colour pass's alpha test, at runtime: one launch can then photograph the
-// same fronds with the cut-out on and off, which is the only comparison that
-// isolates the test from the scene.
+// The colour pass's alpha test, and the mask's mip level, at runtime: one launch
+// can then photograph the same fronds every way, which is the only comparison
+// that isolates the test from the scene.
 static bool32 coralAlphaCutOn = 1;
 
 void
@@ -694,6 +694,20 @@ objSetAlphaCut(bool32 on)
 
 bool32
 objAlphaCutEnabled(void) { return coralAlphaCutOn; }
+
+// Whether a cut-out reads its mask at mip 0. On is the fix; off is the test that
+// reproduces the fringe a minified mask makes, so the two can be photographed at
+// one pose.
+bool32 coralAlphaMipsOn = 1;
+
+void
+objSetAlphaMips(bool32 on)
+{
+	coralAlphaMipsOn = on ? 1 : 0;
+}
+
+bool32
+objAlphaMipsEnabled(void) { return coralAlphaMipsOn; }
 
 uint64
 casterRingBytes(void) { return vk.casterRing.used; }

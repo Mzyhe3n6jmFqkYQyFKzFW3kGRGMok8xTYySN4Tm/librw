@@ -12,7 +12,8 @@
 
 cbuffer Object : register(b0)
 {
-	// x: 1 when this draw is alpha-tested, y: the reference
+	// x: 1 when this draw is alpha-tested, y: the reference,
+	// z: 1 when the mask must be read at level 0
 	float4 alphaParams;
 
 	float4x4 transform;	// world * view * proj
@@ -291,7 +292,9 @@ float CoralShadowFactor(float3 worldPos, float3 normal)
 float4 PSMain(VSOut input) : SV_Target
 {
 	float2 uv = input.uv;
-	float4 t0 = tex0.Sample(samp0, uv);
+	float4 t0 = (alphaParams.x > 0.5 && alphaParams.z > 0.5)
+	             ? tex0.SampleLevel(samp0, uv, 0)
+	             : tex0.Sample(samp0, uv);
 	float3 base = t0.rgb;
 	float alpha = input.color.a*coralMatColour.a*t0.a;
 

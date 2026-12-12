@@ -92,8 +92,21 @@ def main():
         raise SystemExit("could not find the object cbuffer")
     body = body.replace("cbuffer Object : register(b0)\n{",
                         "cbuffer Object : register(b0)\n{\n"
-                        "\t// x: 1 when this draw is alpha-tested, y: the reference\n"
+                        "\t// x: 1 when this draw is alpha-tested, y: the reference,\n"
+                        "\t// z: 1 when the mask must be read at level 0\n"
                         "\tfloat4 alphaParams;\n", 1)
+    # The mask and the mip chain. A leaf's mask minified to a 4x4 mip is nearly
+    # all alpha 0.5, so an alpha test at 0x80 turns the whole card into a uniform
+    # dark fringe - and only *at range*, which is where the user sees it. The
+    # colour may minify; the mask may not, so a cut-out samples level 0.
+    old = "\tfloat4 t0 = tex0.Sample(samp0, uv);\n"
+    if old not in body:
+        raise SystemExit("could not find the albedo sample")
+    body = body.replace(
+        old,
+        "\tfloat4 t0 = (alphaParams.x > 0.5 && alphaParams.z > 0.5)\n"
+        "\t             ? tex0.SampleLevel(samp0, uv, 0)\n"
+        "\t             : tex0.Sample(samp0, uv);\n", 1)
     old = "\tfloat3 V = normalize(eye.xyz - input.worldPos);"
     if old not in body:
         raise SystemExit("could not find the view vector")

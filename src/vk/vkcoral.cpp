@@ -40,6 +40,9 @@ namespace vulkan {
 
 enum { CORAL_PIPE_MAX = 16 };
 
+// The cut-out mask's mip level, owned by vkobj.cpp (the runtime switch).
+extern bool32 coralAlphaMipsOn;
+
 static VkShaderModule coralVS;
 static VkShaderModule coralPS;
 static VkDescriptorSetLayout coralSetLayouts[3];
@@ -611,8 +614,46 @@ objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh)
 	                  objCasterHasAlpha(albedo) ? 1 : 0;
 	objectConstants.alphaParams[0] = alphaCut ? 1.0f : 0.0f;
 	objectConstants.alphaParams[1] = alphaCut ? 0x80 / 255.0f : 0.0f;
-	objectConstants.alphaParams[2] = 0.0f;
+	// z: whether a cut-out reads its mask at level 0 (see make_coral.py). The
+	// mips of a leaf mask are nearly all alpha 0.5 at 4x4, so an alpha test over
+	// them turns a card into a uniform dark fringe at range, which is where the
+	// user sees it; the switch exists so one launch can photograph both.
+	objectConstants.alphaParams[2] = coralAlphaMipsOn ? 1.0f : 0.0f;
 	objectConstants.alphaParams[3] = 0.0f;
+	// The foliage diagnostic: the user's hard dark outline means either a mask
+	// read at the wrong mip, a fringe drawn with blend instead of cut, or a
+	// transparent rectangle drawn by a path that never had a cut. Which of those
+	// it is depends on the *draw*, so every mesh whose texture name says foliage
+	// (or whose raster carries alpha) says here which path it took and with what
+	// state - once per raster, so a street of palms is a dozen lines and not a
+	// thousand.
+	if(albedo != nil && mesh->material != nil &&
+	   mesh->material->texture != nil){
+		Raster *r = albedo;
+		static Raster *seen[128];
+		static uint32 numSeen;
+		uint32 i;
+		for(i = 0; i < numSeen; i++)
+			if(seen[i] == r)
+				break;
+		const char *name = mesh->material->texture->name;
+		bool interesting = name != nil &&
+		    (strstr(name, "veg") != nil || strstr(name, "palm") != nil ||
+		     strstr(name, "plant") != nil || strstr(name, "leaf") != nil ||
+		     strstr(name, "tree") != nil || strstr(name, "shad") != nil ||
+		     strstr(name, "deco") != nil || strstr(name, "bill") != nil);
+		bool hasAlpha = objCasterHasAlpha(r) != 0;
+		if(i == numSeen && numSeen < 128 && (interesting || hasAlpha)){
+			seen[numSeen++] = r;
+			RasterExt *ext = getRasterExt(r);
+			logLine("coral foliage %s: raster %p fmt 0x%03x vk %d hasAlpha %d | "
+			        "cut %d blend %u/%u zwrite %d | world pipe\n",
+			        name ? name : "(no name)", (void*)r,
+			        (unsigned)r->format & 0xF00, ext ? ext->format : -1,
+			        hasAlpha ? 1 : 0, (int32)alphaCut, stateCache.srcBlend,
+			        stateCache.destBlend, stateCache.zWrite ? 1 : 0);
+		}
+	}
 	if(!bindCoral(header->strip ? 1 : 0, alphaCut))
 		return;
 
