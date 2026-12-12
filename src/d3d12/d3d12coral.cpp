@@ -288,13 +288,20 @@ float CoralShadowAngle(float2 px)
 float CoralShadowRing(float2 uv, float2 texel, float depth, float spread,
                       float ang)
 {
+	// A Vogel spiral, not a ring: the samples are evenly spread over the disc's
+	// *area* and have no preferred direction, so a wide penumbra is not sampled
+	// along eight spokes. A ring leaves a visible stencil where the factor is
+	// intermediate - measured on a car's bonnet at 1920x1080, where the factor
+	// view showed the hatch in the factor itself - and sixteen is the smallest
+	// count that stops the pattern being legible at that resolution.
 	float lit = 0.0;
-	[unroll] for(int i = 0; i < 8; i++){
-		float a = ang + (float)i * 0.78539816;
-		float2 o = float2(cos(a), sin(a)) * spread;
+	[unroll] for(int i = 0; i < 16; i++){
+		float r = sqrt(((float)i + 0.5) * 0.0625);
+		float a = ang + (float)i * 2.39996323;
+		float2 o = float2(cos(a), sin(a)) * (r * spread);
 		lit += depth > CoralShadowDepth(uv + o * texel) ? 0.0 : 1.0;
 	}
-	return lit * 0.125;
+	return lit * 0.0625;
 }
 
 float CoralShadowFactorFar(float3 worldPos, float3 normal, float2 px)
