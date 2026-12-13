@@ -757,9 +757,14 @@ createSwapchain(void)
 void
 updateTargetSize(void)
 {
-	if(!vk.real || !vk.swapchainValid)
+	if(!vk.real)
 		return;
 
+	// A swap chain that present marked out of date must still be recreated here:
+	// returning early on `!swapchainValid` left a resized window drawing 1920 into
+	// a 640 swap chain and nothing ever asked again - the guard refused the shot,
+	// which is how it was found.
+	//
 	// What the camera renders into is the truth about the size the frame wants;
 	// the window's client area is the fallback before a camera exists.
 	int32 w = vk.extent.width, h = vk.extent.height;

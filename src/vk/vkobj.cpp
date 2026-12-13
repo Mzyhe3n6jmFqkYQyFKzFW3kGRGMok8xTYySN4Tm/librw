@@ -736,11 +736,24 @@ frameStats(uint64 *passes, uint64 *presented, uint64 *withoutPass,
 }
 
 void
-objLogAlbedoBinding(const char *name, void *bound, void *owned)
+objLogAlbedoBinding(const char *name, void *boundRaster, void *ownedRaster)
 {
-	logLine("coral albedo binding: %s bound %p owned %p %s\n",
-	        name ? name : "(none)", bound, owned,
-	        bound == owned ? "SAME - the override is not bound" : "override");
+	Raster *bound = (Raster*)boundRaster;
+	Raster *owned = (Raster*)ownedRaster;
+	RasterExt *b = bound ? getRasterExt(bound) : nil;
+	RasterExt *o = owned ? getRasterExt(owned) : nil;
+	logLine("coral albedo binding: %s\n"
+	        "  bound %p view %p image %p\n"
+	        "  owned %p view %p image %p\n"
+	        "  %s\n",
+	        name ? name : "(none)",
+	        (void*)bound, b ? (void*)b->view : nil, b ? (void*)b->image : nil,
+	        (void*)owned, o ? (void*)o->view : nil, o ? (void*)o->image : nil,
+	        boundRaster == ownedRaster ? "SAME - the override is not bound"
+	                                   : (b && o && b->view == o->view)
+	                                     ? "override bound, SAME VIEW - alias of the "
+	                                       "material's own raster"
+	                                     : "override bound, different view");
 }
 
 void
