@@ -403,6 +403,25 @@ uint64 casterRingBytes(void);
 uint64 casterRingCapacity(void);
 uint64 casterRingOverflows(void);
 
+// The swap chain's extent, for a caller that has to know whether the picture it
+// is drawn into and the image it is presented in are the same size. A client area
+// narrower than the swap chain leaves an undrawn strip - that is the user's
+// "flicker", and it was a resize, not the renderer.
+void windowExtent(uint32 *width, uint32 *height);
+
+// Window passes opened, frames presented, and presents that opened no window
+// pass this frame. A frame can open more than one pass (the reflection closes and
+// reopens it), so passes may exceed frames; a present with none presents an image
+// nobody wrote, which is a flat frame with no other trace. A frame with no draws
+// at all (a loading screen) is one of these and is not a defect.
+void frameStats(uint64 *passes, uint64 *presented, uint64 *withoutPass,
+                uint64 *clearsAfterDraw);
+
+// Meshes drawn this frame with an albedo view and without one. A frame whose
+// world went black but kept a single magenta quad lost the textured path, and
+// these two say whether the raster or its view was the one that went missing.
+void textureStats(uint64 *textured, uint64 *untextured, uint32 *albedoNil);
+
 // The shaded pass's alpha test at runtime: a leaf card is discarded below 0x80
 // with blending off and depth write on when this is on, and drawn the old way
 // (blended over whatever is behind it) when it is off. One launch can then

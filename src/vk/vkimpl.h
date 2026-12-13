@@ -55,7 +55,13 @@ enum
 	DESC_SET_SAMPLERS = 2,	// one immutable set per sampler state
 
 	NUM_SAMPLER_STATES = 4,	// clamp/wrap x point/linear
-	MAX_DESC_SETS_PER_FRAME = 2048,
+	// One set per drawn mesh, so a frame's need is its mesh count, not a taste:
+	// the densest views of a rotating sweep ask for more than two thousand, and
+	// a frame that runs out stops drawing - which presented as an empty image
+	// about a third of the time it happened. Four times the old cap leaves the
+	// sweep with headroom; the count is logged per frame so the ceiling is a
+	// number and not a guess.
+	MAX_DESC_SETS_PER_FRAME = 8192,
 };
 
 // The second dynamic block of the parameters set. The stock block at binding 0
@@ -231,6 +237,38 @@ struct DeviceState
 	// and the radar's tiles vanishing - are consistent with a frame that ran out
 	// of something late in its draw list, so the numbers that would say so are
 	// kept rather than guessed at.
+	// Window passes opened, against framesPresented: a frame that opened none
+	// presents an image nobody wrote, which is a flat frame with no other trace.
+	uint64 windowPasses;
+	// Draw calls already recorded when this frame began, and the number of
+	// windows passes that cleared the image after a draw had gone into it.
+	// A frame whose clear lands after its scene draws is a flat frame that
+	// *had* a pass, which is the other branch from "opened no pass".
+	uint64 drawsAtFrameStart;
+	// The swap-chain image the frame draws into, kept for the grab: a grab
+	// that copies an image by position rather than by what the frame wrote
+	// hands back a frame nobody drew, about once in a hundred.
+	uint32 frameImage;
+	// The image the window pass actually drew into, and how many command
+	// buffers were submitted for the frame and for the grab: a grab that reads
+	// an image the pass never drew is a pass opened before this frame acquired.
+	uint32 passImage;
+	uint64 frameSubmits;
+	uint64 copySubmits;
+	// Meshes drawn this frame with an albedo view and without one. A frame
+	// whose world went black but kept one magenta quad lost the textured
+	// path, and these two say whether the raster or its view was missing.
+	uint64 texturedMeshes;
+	uint64 untexturedMeshes;
+	// Albedo rasters that had no view this frame, and how many of them have
+	// been named: "the view is nil" has three causes with three different
+	// fixes, so the first three say which one a flat frame hit.
+	uint32 albedoNilThisFrame;
+	uint32 albedoNilNamed;
+	uint64 clearsAfterDraw;
+	bool32 windowPassThisFrame;
+	uint64 passesAtFrameStart;
+	uint64 framesWithoutPass;
 	uint32 textureSetsThisFrame;
 	uint32 textureSetFailures;
 	uint32 vertexRingResets;

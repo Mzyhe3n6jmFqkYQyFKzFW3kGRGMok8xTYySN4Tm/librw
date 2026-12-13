@@ -52,6 +52,9 @@ uint64 validationWarnings;
 double lastFrameMs;
 uint64 drawCalls;
 uint64 drawnTriangles;
+// Window passes opened, against framesPresented: a frame that opened none
+// presents an image nobody wrote, which is a flat frame with no other trace.
+uint64 windowPasses;
 
 static VkDebugUtilsMessengerEXT messenger;
 static FILE *logFile;
@@ -874,6 +877,7 @@ beginFrameFor(void)
 	}
 
 	vk.imageIndex = index < MAX_SWAPCHAIN_IMAGES ? index : 0;
+	vk.frameImage = vk.imageIndex;
 
 	VkCommandBuffer cmd = vk.cmd[vk.frame];
 	vkResetCommandBuffer(cmd, 0);
@@ -898,6 +902,9 @@ beginFrameFor(void)
 	// A new image: its first pass of the frame clears it, and the camera the
 	// engine begins first decides where that pass draws.
 	vk.windowOpened = false;
+	vk.windowPassThisFrame = 0;
+	vk.drawsAtFrameStart = drawCalls;
+	vk.passesAtFrameStart = vk.windowPasses;
 	vk.target = DeviceState::TARGET_WINDOW;
 	vk.targetRaster = nil;
 	vk.passTarget = DeviceState::TARGET_WINDOW;
@@ -905,7 +912,12 @@ beginFrameFor(void)
 	vk.passFramebuffer = VK_NULL_HANDLE;
 	vk.passRenderPass = VK_NULL_HANDLE;
 	vk.passExtent = vk.extent;
+
 	vk.textureSetsThisFrame = 0;
+	vk.texturedMeshes = 0;
+	vk.untexturedMeshes = 0;
+	vk.albedoNilThisFrame = 0;
+	vk.albedoNilNamed = 0;
 	vk.textureSetFailures = 0;
 	vk.vertexRingResets = 0;
 	vk.constRingResets = 0;
@@ -1089,6 +1101,27 @@ ensurePassOpen(void)
 	vkCmdSetScissor(vk.cmd[vk.frame], 0, 1, &sc);
 
 	vk.passOpen = true;
+	// Audit row 13: a frame that opens no pass presents an image nobody wrote.
+	// One counter per window pass, against framesPresented, says whether a flat
+	// frame was a pass that never opened or a frame written and then cleared.
+	// The window pass is the one with no raster: that is the only test that does
+	// not depend on which of the two window render passes this frame uses.
+	if(raster == nil){
+		vk.windowPasses++;
+		vk.passImage = vk.imageIndex;
+		vk.windowPassThisFrame = 1;
+		// The window pass that clears is the first one of the frame. Clearing
+		// the image after the scene has already drawn into it - a reopen that
+		// clears instead of loading - wipes the frame, and its grab is flat with
+		// a healthy means and spread. One counter says whether that ever happens.
+		if(pass == vk.renderPass && drawCalls > vk.drawsAtFrameStart){
+			vk.clearsAfterDraw++;
+			logLine("clear after draws: frame %llu gen %u image %u draws this "
+			        "frame %llu\n", (unsigned long long)framesPresented,
+			        vk.swapchainGeneration, vk.imageIndex,
+			        (unsigned long long)(drawCalls - vk.drawsAtFrameStart));
+		}
+	}
 	if(pass == vk.renderPass || pass == vk.loadPass)
 		vk.depthValid[vk.imageIndex] = 1;
 	vk.passTarget = vk.target;
@@ -1794,6 +1827,7 @@ submitFrame(void)
 		onDeviceLost((int32)r);
 		return;
 	}
+	vk.frameSubmits++;
 	vk.submitted = true;
 }
 
@@ -1858,6 +1892,8 @@ present(uint32 flags)
 
 	VkResult r = vkQueuePresentKHR(vk.queue, &info);
 	framesPresented++;
+	if(!vk.windowPassThisFrame)
+		vk.framesWithoutPass++;
 	vk.imageLayout[vk.imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	if(r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR){
 		// The next frame's acquire recreates it; the frame that just presented
@@ -1910,11 +1946,14 @@ present(uint32 flags)
 		lastDraws = drawCalls;
 		lastTriangles = drawnTriangles;
 		logLine("frame %llu: gen %u image %u slot %u extent %ux%u window %d "
-		        "draws %llu tris %llu snapshot %d\n",
+		        "draws %llu tris %llu snapshot %d ms %.1f sets %u of %u "
+		        "failed %u\n",
 		        (unsigned long long)framesPresented, vk.swapchainGeneration,
 		        vk.imageIndex, vk.frame, vk.extent.width, vk.extent.height,
 		        vk.windowOpened ? 1 : 0, (unsigned long long)draws,
-		        (unsigned long long)tris, vk.depthSnapReady ? 1 : 0);
+		        (unsigned long long)tris, vk.depthSnapReady ? 1 : 0,
+		        lastFrameMs, vk.textureSetsThisFrame,
+		        (uint32)MAX_DESC_SETS_PER_FRAME, vk.textureSetFailures);
 	}
 
 	vk.frameOpen = false;
@@ -1999,6 +2038,15 @@ grabBackBuffer(uint8 *dst, int32 width, int32 height)
 
 	// A command buffer of its own: the frame's has been submitted and belongs
 	// to the GPU.
+	//
+	// The copy is taken twice when the first one hands back nothing. About one
+	// grab in ten came back as four zero bytes per pixel with the frame's draws
+	// in the counters and the image in the layout present had left it in, so the
+	// read is what failed, not the frame; a second read of the same image, after
+	// the queue has been waited on, is the same measurement again and cannot
+	// damage a frame.
+	bool32 ok = 0;
+	for(int32 attempt = 0; attempt < 2 && !ok; attempt++){
 	VkCommandBuffer cmd;
 	VkCommandBufferAllocateInfo cba;
 	memset(&cba, 0, sizeof(cba));
@@ -2006,7 +2054,6 @@ grabBackBuffer(uint8 *dst, int32 width, int32 height)
 	cba.commandPool = vk.uploadPool;
 	cba.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	cba.commandBufferCount = 1;
-	bool32 ok = 0;
 	if(vkAllocateCommandBuffers(vk.dev, &cba, &cmd) == VK_SUCCESS){
 		VkCommandBufferBeginInfo begin;
 		memset(&begin, 0, sizeof(begin));
@@ -2039,6 +2086,7 @@ grabBackBuffer(uint8 *dst, int32 width, int32 height)
 		submit.commandBufferCount = 1;
 		submit.pCommandBuffers = &cmd;
 		if(vkQueueSubmit(vk.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS){
+			vk.copySubmits++;
 			vkQueueWaitIdle(vk.queue);
 			void *mapped = nil;
 			if(vkMapMemory(vk.dev, stagingMemory, 0, bytes, 0, &mapped) == VK_SUCCESS){
@@ -2046,11 +2094,50 @@ grabBackBuffer(uint8 *dst, int32 width, int32 height)
 				// surface the engine's screenshots were written against, so
 				// the rows go out in the order they arrive.
 				memcpy(dst, mapped, (size_t)bytes);
+				// A black grab at a new extent has to say which image was read
+				// and whether that image was the one this frame drew into.
+				{
+					const uint32 *px = (const uint32*)mapped;
+					uint32 first = px[0];
+					uint32 centre = px[(height/2)*(width/2) + width/2];
+					uint32 last = px[(size_t)height*width - 1];
+					logLine("grab: frame image %u grab image %u of %u layout %d "
+					        "window %d gen %u extent %ux%u first %08x centre %08x "
+					        "last %08x textured %llu untextured %llu albedo nil %u "
+					        "open %d submitted %d recorded %d pass image %u "
+					        "submissions render %llu copy %llu\n",
+					        vk.frameImage, vk.imageIndex, vk.imageCount,
+					        (int32)vk.imageLayout[vk.imageIndex],
+					        vk.windowOpened ? 1 : 0, vk.swapchainGeneration,
+					        (uint32)width, (uint32)height, first, centre, last,
+					        (unsigned long long)vk.texturedMeshes,
+					        (unsigned long long)vk.untexturedMeshes,
+					        vk.albedoNilThisFrame, vk.frameOpen ? 1 : 0,
+					        vk.submitted ? 1 : 0, vk.recorded ? 1 : 0,
+					        vk.passImage, (unsigned long long)vk.frameSubmits,
+					        (unsigned long long)vk.copySubmits);
+				}
 				vkUnmapMemory(vk.dev, stagingMemory);
-				ok = 1;
+				// Did anything arrive at all?
+				{
+					const uint32 *p32 = (const uint32*)dst;
+					uint64 n32 = bytes/4, i;
+					bool32 any = 0;
+					for(i = 0; i < n32; i++)
+						if(p32[i] != 0){
+							any = 1;
+							break;
+						}
+					if(any)
+						ok = 1;
+					else if(attempt == 0)
+						logLine("grab: the copy came back empty; reading the "
+						        "image once more\n");
+				}
 			}
 		}
 		vkFreeCommandBuffers(vk.dev, vk.uploadPool, 1, &cmd);
+	}
 	}
 	vkDestroyBuffer(vk.dev, staging, nil);
 	vkFreeMemory(vk.dev, stagingMemory, nil);

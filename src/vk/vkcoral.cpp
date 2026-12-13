@@ -440,8 +440,14 @@ coralTextureSet(void)
 	info.descriptorSetCount = 1;
 	info.pSetLayouts = &coralSetLayouts[DESC_SET_TEXTURES];
 	VkDescriptorSet set;
-	if(vkAllocateDescriptorSets(vk.dev, &info, &set) != VK_SUCCESS)
+	if(vkAllocateDescriptorSets(vk.dev, &info, &set) != VK_SUCCESS){
+		// The pool is capped at MAX_DESC_SETS_PER_FRAME, and a frame that
+		// reaches the cap stops drawing: the number has to say so, or a heavy
+		// frame and a frame that ran out look the same from outside.
+		vk.textureSetFailures++;
 		return VK_NULL_HANDLE;
+	}
+	vk.textureSetsThisFrame++;
 
 	VkDescriptorImageInfo images[8];
 	VkWriteDescriptorSet writes[8];
@@ -652,6 +658,34 @@ objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh)
 			        (unsigned)r->format & 0xF00, ext ? ext->format : -1,
 			        hasAlpha ? 1 : 0, (int32)alphaCut, stateCache.srcBlend,
 			        stateCache.destBlend, stateCache.zWrite ? 1 : 0);
+		}
+	}
+	// Which of the two paths this mesh took. A frame that went black but kept a
+	// magenta quad is a frame whose textured meshes lost their view, so the
+	// count has to be per frame and per kind.
+	{
+		RasterExt *aext = albedo != nil ? getRasterExt(albedo) : nil;
+		if(aext != nil && aext->view != VK_NULL_HANDLE)
+			vk.texturedMeshes++;
+		else{
+			vk.untexturedMeshes++;
+			// The material's albedo has no view. Which of the three it is
+			// decides the fix: a nil raster is a texture that never uploaded, a
+			// nil ext is one that was released under a draw, and a nil view with
+			// pixels is an image whose view was never made. The first three of a
+			// frame are named, and the frame's count goes in the grab line.
+			vk.albedoNilThisFrame++;
+			if(vk.albedoNilNamed < 3){
+				vk.albedoNilNamed++;
+				logLine("coral albedo nil: raster %p format 0x%x %ux%u pixels %p "
+				        "ext %p view %p\n", (void*)albedo,
+				        albedo ? (unsigned)albedo->format & 0xF00 : 0u,
+				        albedo ? (uint32)albedo->width : 0u,
+				        albedo ? (uint32)albedo->height : 0u,
+				        albedo ? (void*)albedo->pixels : nil,
+				        (void*)aext,
+				        (aext ? (void*)aext->view : nil));
+			}
 		}
 	}
 	if(!bindCoral(header->strip ? 1 : 0, alphaCut))

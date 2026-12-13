@@ -718,6 +718,31 @@ casterRingCapacity(void) { return vk.casterRing.size; }
 uint64
 casterRingOverflows(void) { return vk.casterRingOverflows; }
 
+void
+windowExtent(uint32 *width, uint32 *height)
+{
+	if(width) *width = vk.extent.width;
+	if(height) *height = vk.extent.height;
+}
+
+void
+frameStats(uint64 *passes, uint64 *presented, uint64 *withoutPass,
+           uint64 *clearsAfterDraw)
+{
+	if(passes) *passes = vk.windowPasses;
+	if(presented) *presented = framesPresented;
+	if(withoutPass) *withoutPass = vk.framesWithoutPass;
+	if(clearsAfterDraw) *clearsAfterDraw = vk.clearsAfterDraw;
+}
+
+void
+textureStats(uint64 *textured, uint64 *untextured, uint32 *albedoNil)
+{
+	if(textured) *textured = vk.texturedMeshes;
+	if(untextured) *untextured = vk.untexturedMeshes;
+	if(albedoNil) *albedoNil = vk.albedoNilThisFrame;
+}
+
 static uint64
 ringUpload(const void *data, uint64 bytes)
 {
