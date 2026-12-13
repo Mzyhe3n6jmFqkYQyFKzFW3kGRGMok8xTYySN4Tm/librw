@@ -20,6 +20,7 @@
 #include "gl/rwgl3.h"
 #include "gl/rwgl3plg.h"
 #include "vk/rwvulkan.h"
+#include "d3d12/rwd3d12.h"
 
 #define PLUGIN_ID ID_MATFX
 
@@ -621,6 +622,9 @@ registerMatFXPlugin(void)
 	wdgl::initMatFX();
 	gl3::initMatFX();
 	vulkan::initMatFX();
+#ifdef RW_D3D12
+	d3d12::initMatFX();
+#endif
 
 	matFXGlobals.atomicOffset =
 	Atomic::registerPlugin(sizeof(int32), ID_MATFX,

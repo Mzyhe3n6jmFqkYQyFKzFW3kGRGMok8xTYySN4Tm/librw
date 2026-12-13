@@ -30,7 +30,7 @@ struct EngineOpenParams
 namespace d3d12 {
 
 void registerPlatformPlugins(void);
-
+void initMatFX(void);
 extern Device renderdevice;
 
 // What the device is, in the words of whatever adapter answered. The log line
@@ -51,6 +51,10 @@ extern uint64 framesPresented;
 extern uint64 fenceWaits;
 extern double lastFrameMs;	// CPU time from beginFrame to Present returning
 extern uint64 validationErrors;	// debug layer messages at error or corruption
+// Drains the debug layer's queue into the counters and the log. Called by the
+// device at the end of a frame, and by the HDR resolve on either side of its own
+// passes so a validation error can be attributed to the scene or to the resolve.
+void d3d12ReportValidation(void);
 extern uint64 validationWarnings;
 
 // The immediate-mode vertex, in the layout the rest of librw fills in: a screen
@@ -242,6 +246,8 @@ struct InstanceDataHeader : rw::InstanceDataHeader
 
 // The D3D12 object pipeline: one vertex layout for the world and for Im3D,
 // because both fill the same Im3DVertex the Direct3D 9 path does.
+bool32 isObjectPipeline(Pipeline *pipe);
+
 class ObjPipeline : public rw::ObjPipeline
 {
 public:
@@ -257,6 +263,39 @@ void defaultInstanceCB(Geometry *geo, InstanceDataHeader *header, bool32 reinsta
 void defaultUninstanceCB(Geometry *geo, InstanceDataHeader *header);
 void defaultRenderCB(Atomic *atomic, InstanceDataHeader *header);
 ObjPipeline *makeDefaultPipeline(void);
+
+// A ring offset that means "draw the geometry's own vertex buffer": a real ring
+// offset of zero is a valid answer from skinUploadMesh, so zero cannot be the
+// sentinel.
+enum { NO_RING_OFFSET = 0xFFFFFFFF };
+
+// The default object pass, split so a mesh whose vertices are somewhere other
+// than the geometry's vertex buffer - the skinned path puts them in the frame's
+// ring - is drawn by exactly the same program, lights and material as the rest
+// of the geometry. begin once per atomic, draw each mesh, and pass NO_RING_OFFSET
+// for a mesh that has not moved.
+bool32 defaultBeginAtomic(Atomic *atomic, InstanceDataHeader *header);
+void defaultDrawMeshAt(InstanceDataHeader *header, InstanceMesh *mesh,
+	uint32 ringOffset);
+
+// --- skinning -------------------------------------------------------------
+//
+// A skinned atomic carries weights and bone indices for a palette the Direct3D
+// 9 backend applies in a vertex shader. This backend has no palette program: the
+// mesh is deformed on the CPU and uploaded in the stock vertex layout, so a ped
+// is lit, textured and blended by the very program the world is. The palette is
+// composed the way d3d9skin.cpp composes it, so the two backends bend a mesh the
+// same way; only the side of the bus the multiply happens on differs.
+//
+// skinBeginAtomic composes one atomic's palette; skinUploadMesh deforms one mesh
+// and returns where its vertices are in the ring. False from either means there
+// is nothing to deform and the caller draws the mesh as it stands.
+bool32 skinBeginAtomic(Atomic *atomic, InstanceDataHeader *header);
+bool32 skinUploadMesh(InstanceMesh *mesh, uint32 *ringOffset);
+// The backend's own skinned callback: deform, then draw through the default
+// object pass. Coral's side keeps its own callback and shades the same vertices.
+void skinRenderCB(Atomic *atomic, InstanceDataHeader *header);
+void initSkin(void);
 
 // --- the shaded object pass ------------------------------------------------
 //
@@ -345,8 +384,41 @@ void objSetTexture(int32 slot, Raster *raster);
 // Starts a shaded atomic: binds the pipeline state for the current blend and
 // depth-write states, the frame record, the transform and the shadow map.
 // False when the atomic has no geometry to draw.
+// The float scene target is open between hdrFrameBegin and hdrResolve. A scene
+// draw issued outside it is drawn against the UNORM backbuffer with a float
+// pipeline, and the debug layer drops it: a frame with no world. The backend
+// counts those draws and says so once a second, so the condition is a number
+// instead of a picture to be explained.
+bool32 hdrSceneIsOpen(void);
+void hdrNoteSceneDraw(void);
+// Shaded atomics drawn this frame, and the last completed frame's count: zero is
+// a frame without a world, which no mean can report. Both object paths count:
+// Coral's shaded one and the default one, because the world can take either.
+uint32 WorldDrawsThisFrame(void);
+uint32 WorldDrawsLastFrame(void);
+// The two sizes a frame is presented from: the window's client area and the
+// swap chain. They are the same unless something moved the window after launch,
+// and a client narrower than the swap chain presents an undrawn strip - the
+// defect that reads as an empty frame. Both are 0 when there is no device.
+void FrameClientSize(int32 *width, int32 *height);
+void FrameSwapchainSize(int32 *width, int32 *height);
+void NoteDefaultDraw(void);
+// The frame's vertex-ring use, in bytes: peak of the frame and the per-frame
+// capacity, and how many times a frame's region ran out and restarted. A ring
+// that wraps inside a frame puts a draw's own vertices under a draw recorded
+// earlier in the same list, which is a picture that is right in a still pose and
+// wrong while moving, so the number is printed with the world's count.
+uint32 VertexRingPeak(void);
+uint32 VertexRingCapacity(void);
+uint32 VertexRingWraps(void);
+
 bool32 objBeginAtomic(Atomic *atomic);
 void objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh);
+// The same draw for a mesh whose vertices are in the frame's ring at
+// `ringOffset`, which is where the skinned path leaves them. Must follow
+// objBeginAtomic, exactly like objDrawMesh.
+void objDrawMeshAt(InstanceDataHeader *header, InstanceMesh *mesh,
+	uint32 ringOffset);
 void objEndAtomic(void);
 
 // --- the sun shadow map ----------------------------------------------------
@@ -383,6 +455,32 @@ struct SkyRecord
 	float misc[4];		// exposure, HDR target, unused, unused
 };
 void skyDraw(const SkyRecord *sky);
+
+// --- ambient occlusion -----------------------------------------------------
+//
+// CoralAO's shape on the frame's own depth: the game publishes the settings,
+// the backend runs the two hemispheres and their blurs at half resolution and
+// composites the contact term before the HDR resolve. The sky term is read by
+// the shaded pass on the next frame, as CoralAO does on Direct3D 9.
+void aoSetParams(float strength, float radius, float skyRadius, int32 samples,
+	float skyStrength);
+// True when this frame has a sky visibility buffer for the shaded pass to read.
+bool32 aoHasSky(void);
+
+// --- Coral's HDR frame -----------------------------------------------------
+//
+// The scene is drawn into a floating point target and resolved onto the
+// backbuffer at the end of the frame: exposure, Coral's tone curve, an optional
+// quarter resolution bloom, and the display encoding the backbuffer expects.
+// Begin after the camera update (that is the call that binds the frame's own
+// target); end before the camera update ends. When no scene is open both calls
+// do nothing.
+bool32 hdrBeginScene(void);
+void hdrEndScene(float exposure, float bloom, int32 toneMap,
+	float reinhardWhite);
+// True between the two calls, for a caller that wants to know where the frame
+// is going.
+bool32 hdrActive(void);
 
 // Draws one instance header with the world matrix, for the game's renderer.
 void renderAtomic(Atomic *atomic);

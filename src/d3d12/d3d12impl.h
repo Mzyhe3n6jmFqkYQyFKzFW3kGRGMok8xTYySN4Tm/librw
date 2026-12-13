@@ -48,6 +48,26 @@ struct DeviceState
 	uint32 rtvNext;
 	ID3D12Resource *depth;
 	ID3D12DescriptorHeap *dsvHeap;
+	// The frame's depth as a texture, for the AO pass, and the state it is in so
+	// the transition back to a depth target is also tracked.
+	uint32 depthSrv;
+	int32 depthState;
+	/*
+	 * A copy of the frame's depth, taken at the start of the next frame.
+	 *
+	 * The shaded pass cannot sample the depth it is writing: a resource cannot be
+	 * a depth attachment and a shader input at once. The occlusion the object
+	 * program computes is a reading of the *previous* frame's depth, taken by
+	 * copying the depth target into this texture before anything draws - which is
+	 * what the other backend's full-resolution AO does, and the copy is what lets
+	 * it live inside the shaded program instead of in a pass of its own.
+	 */
+	ID3D12Resource *depthSnapshot;
+	uint32 depthSnapshotSrv;
+	// The target the scene is drawing into. It is the backbuffer's RTV unless
+	// CoralHDR is on, in which case it is the floating point scene target; the
+	// shadow pass restores this one when it is done, not the backbuffer.
+	D3D12_CPU_DESCRIPTOR_HANDLE sceneRTV;
 
 	ID3D12Fence *fence;
 	HANDLE fenceEvent;
@@ -63,8 +83,10 @@ struct DeviceState
 	ID3D12DescriptorHeap *samplerHeap;
 
 	ID3D12RootSignature *im2dRoot;
-	ID3D12PipelineState *im2dPSO;
-	ID3D12PipelineState *im2dPSOAdd;
+	// D3D12 bakes the blend factors and the depth test/write into the pipeline
+	// state, so the 2D path keeps a cache keyed on exactly that; the count is
+	// also the "is the 2D path open" flag.
+	bool32 im2dReady;
 	ID3D12RootSignature *objRoot;
 	ID3D12PipelineState *objPSO;
 	ID3D12PipelineState *objPSOLine;
@@ -109,6 +131,8 @@ struct DeviceState
 	ID3D12Resource *vertexRing;
 	uint8 *vertexPtr;
 	uint64 vertexUsed;
+	uint64 vertexPeak;    // the most this frame used, for the ring assertion
+	uint32 ringWraps;     // times a frame's region ran out and restarted
 
 	ID3D12Resource *constRing;
 	uint8 *constPtr;
@@ -130,6 +154,10 @@ struct DeviceState
 
 	int32 width;
 	int32 height;
+	// The window the swap chain belongs to. Kept so a shutter can read the
+	// client area back: a client narrower than the swap chain presents an
+	// undrawn strip, and the two sizes have to be comparable per frame.
+	void *window;
 	int32 backbufferIndex;
 	LARGE_INTEGER frameStart;
 	D3D12_CPU_DESCRIPTOR_HANDLE currentRTV;
@@ -231,6 +259,20 @@ ID3D12Resource *whiteTextureResource(void);
 void coralOpen(void);
 void coralClose(void);
 uint32 shadowSrvSlot(void);
+
+// Coral's HDR frame: the scene goes into a floating point target and is
+// resolved onto the backbuffer with an exposure, a tone curve and a bloom. The
+// device binds the target at frame begin and resolves it just before present;
+// the game only publishes the numbers through the public header.
+// CoralAO's passes on the frame's own depth: parameters from the game, the
+// hemisphere and the blurs in the backend, the composite before the HDR resolve.
+void aoSetParams(float strength, float radius, float skyRadius, int32 samples,
+	float skyStrength);
+uint32 aoSkySrv(void);
+void aoRun(void);
+
+bool32 hdrFrameBegin(void);
+void hdrResolve(void);
 void im3dTransform(void *vertices, int32 numVertices, Matrix *world, uint32 flags);
 void im3dRenderPrimitive(PrimitiveType primType);
 void im3dRenderIndexedPrimitive(PrimitiveType primType, void *indices, int32 numIndices);
