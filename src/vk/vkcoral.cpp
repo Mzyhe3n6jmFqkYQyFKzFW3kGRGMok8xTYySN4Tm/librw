@@ -93,7 +93,12 @@ struct CoralPipe
 	uint32 zWrite;
 	uint32 topology;	// list or strip: the map is drawn both ways
 	uint32 alphaCut;	// a leaf card: discard below the reference, no blend
-	VkPipeline pipeline;
+	VkPipeline pipeline;		// the window's pass and a camera texture's
+	// The same state for Coral's float scene pass. The shaded pass draws the
+	// world into the HDR target, and Vulkan calls a pass whose colour format
+	// differs incompatible, so this is a second pipeline rather than a second
+	// draw: built on demand, never for a run with [Coral] Hdr = 0.
+	VkPipeline scenePipeline;
 };
 
 static CoralPipe coralPipes[CORAL_PIPE_MAX];
@@ -150,7 +155,7 @@ uint64 coralRefusedDraws(void) { return coralRefusals; }
 
 static VkPipeline
 createCoralPipeline(uint32 srcBlend, uint32 dstBlend, uint32 zWrite, uint32 topology,
-                    uint32 alphaCut)
+                    uint32 alphaCut, VkRenderPass pass)
 {
 	VkPipelineShaderStageCreateInfo stages[2];
 	memset(stages, 0, sizeof(stages));
@@ -273,7 +278,7 @@ createCoralPipeline(uint32 srcBlend, uint32 dstBlend, uint32 zWrite, uint32 topo
 	info.pColorBlendState = &colourBlend;
 	info.pDynamicState = &dynamicInfo;
 	info.layout = coralLayout;
-	info.renderPass = vk.renderPass;
+	info.renderPass = pass;
 	info.subpass = 0;
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
@@ -292,18 +297,29 @@ coralPipeline(uint32 topology, uint32 alphaCut)
 	uint32 src = (uint32)stateCache.srcBlend;
 	uint32 dst = (uint32)stateCache.destBlend;
 	uint32 zWrite = stateCache.zWrite != 0;
+	bool32 scene = vk.passScene != 0;
 	for(uint32 i = 0; i < numCoralPipes; i++)
 		if(coralPipes[i].srcBlend == src && coralPipes[i].dstBlend == dst &&
 		   coralPipes[i].zWrite == zWrite && coralPipes[i].topology == topology &&
-		   coralPipes[i].alphaCut == alphaCut)
-			return coralPipes[i].pipeline;
+		   coralPipes[i].alphaCut == alphaCut){
+			VkPipeline &slot = scene ? coralPipes[i].scenePipeline
+			                         : coralPipes[i].pipeline;
+			if(slot == VK_NULL_HANDLE){
+				slot = createCoralPipeline(src, dst, zWrite, topology, alphaCut,
+				                           scene ? vk.scenePass : vk.renderPass);
+				if(slot == VK_NULL_HANDLE)
+					coralRefuse("vkCreateGraphicsPipelines returned nothing");
+			}
+			return slot;
+		}
 	if(numCoralPipes >= CORAL_PIPE_MAX){
 		// The table is full: this draw reuses another state's pipeline, which
 		// is a wrong picture rather than a missing one, so it says so.
 		coralRefuse("the pipeline table is full");
-		return coralPipes[0].pipeline;
+		return scene ? coralPipes[0].scenePipeline : coralPipes[0].pipeline;
 	}
-	VkPipeline pipeline = createCoralPipeline(src, dst, zWrite, topology, alphaCut);
+	VkPipeline pipeline = createCoralPipeline(src, dst, zWrite, topology, alphaCut,
+	                                          scene ? vk.scenePass : vk.renderPass);
 	if(pipeline == VK_NULL_HANDLE){
 		coralRefuse("vkCreateGraphicsPipelines returned nothing");
 		return VK_NULL_HANDLE;
@@ -313,7 +329,8 @@ coralPipeline(uint32 topology, uint32 alphaCut)
 	coralPipes[numCoralPipes].zWrite = zWrite;
 	coralPipes[numCoralPipes].topology = topology;
 	coralPipes[numCoralPipes].alphaCut = alphaCut;
-	coralPipes[numCoralPipes].pipeline = pipeline;
+	coralPipes[numCoralPipes].pipeline = scene ? VK_NULL_HANDLE : pipeline;
+	coralPipes[numCoralPipes].scenePipeline = scene ? pipeline : VK_NULL_HANDLE;
 	numCoralPipes++;
 	return pipeline;
 }
@@ -932,11 +949,16 @@ coralClose(void)
 {
 	if(vk.dev == VK_NULL_HANDLE)
 		return;
-	for(uint32 i = 0; i < numCoralPipes; i++)
+	for(uint32 i = 0; i < numCoralPipes; i++){
 		if(coralPipes[i].pipeline){
 			vkDestroyPipeline(vk.dev, coralPipes[i].pipeline, nil);
 			coralPipes[i].pipeline = VK_NULL_HANDLE;
 		}
+		if(coralPipes[i].scenePipeline){
+			vkDestroyPipeline(vk.dev, coralPipes[i].scenePipeline, nil);
+			coralPipes[i].scenePipeline = VK_NULL_HANDLE;
+		}
+	}
 	numCoralPipes = 0;
 	if(whiteView){ vkDestroyImageView(vk.dev, whiteView, nil); whiteView = VK_NULL_HANDLE; }
 	if(whiteImage){ vkDestroyImage(vk.dev, whiteImage, nil); whiteImage = VK_NULL_HANDLE; }

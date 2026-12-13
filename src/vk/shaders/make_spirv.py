@@ -49,6 +49,9 @@ SHADERS = [
     ("neo", "PSNeo", "ps_6_0", "neo_ps"),
     ("coral", "VSMain", "vs_6_0", "coral_vs"),
     ("coral", "PSMain", "ps_6_0", "coral_ps"),
+    # Coral's HDR resolve: the float scene target onto the swap chain image.
+    ("hdr", "VSMain", "vs_6_0", "hdr_vs"),
+    ("hdr", "PSMain", "ps_6_0", "hdr_ps"),
 ]
 
 

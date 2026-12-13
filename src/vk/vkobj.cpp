@@ -102,7 +102,13 @@ struct PipeKey
 struct PipeEntry
 {
 	PipeKey key;
-	VkPipeline pipeline;
+	VkPipeline pipeline;		// the window's pass and a camera texture's
+	// The same state for Coral's float scene pass. Vulkan calls the two passes
+	// incompatible - their colour attachments have different formats - so a
+	// pipeline built for one cannot be bound in the other, and this second entry
+	// is created the first time a draw needs it rather than at start-up: a run
+	// with [Coral] Hdr = 0 never pays for it.
+	VkPipeline scenePipeline;
 };
 
 static PipeEntry pipes[NUM_OBJ_PROGRAMS][OBJ_PIPE_MAX];
@@ -175,7 +181,7 @@ cullMode(uint32 rw)
 }
 
 static VkPipeline
-createObjectPipeline(const PipeKey *key, ObjProgram program)
+createObjectPipeline(const PipeKey *key, ObjProgram program, VkRenderPass pass)
 {
 	VkShaderModule vs = objVS;
 	VkShaderModule ps = objPS;
@@ -331,7 +337,7 @@ createObjectPipeline(const PipeKey *key, ObjProgram program)
 	info.pColorBlendState = &colourBlend;
 	info.pDynamicState = &dynamicInfo;
 	info.layout = vk.pipeLayout;
-	info.renderPass = vk.renderPass;
+	info.renderPass = pass;
 	info.subpass = 0;
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
@@ -365,6 +371,10 @@ pipelineFor(uint32 topology, ObjProgram program)
 
 	PipeEntry *cache = pipes[program];
 	uint32 *count = &numPipes[program];
+	// Which of the two passes this draw lands in. The scene pass is Coral's
+	// float target; everything else - the window, the HUD, a camera texture's
+	// reflection - is the swap chain's format.
+	bool32 scene = vk.passScene != 0;
 
 	for(uint32 i = 0; i < *count; i++)
 		if(cache[i].key.topology == key.topology &&
@@ -372,8 +382,13 @@ pipelineFor(uint32 topology, ObjProgram program)
 		   cache[i].key.dstBlend == key.dstBlend &&
 		   cache[i].key.zWrite == key.zWrite &&
 		   cache[i].key.zTest == key.zTest &&
-		   cache[i].key.cull == key.cull)
-			return cache[i].pipeline;
+		   cache[i].key.cull == key.cull){
+			VkPipeline &slot = scene ? cache[i].scenePipeline : cache[i].pipeline;
+			if(slot == VK_NULL_HANDLE)
+				slot = createObjectPipeline(&key, program,
+				                            scene ? vk.scenePass : vk.renderPass);
+			return slot;
+		}
 
 	if(*count >= OBJ_PIPE_MAX){
 		static bool32 said;
@@ -382,13 +397,15 @@ pipelineFor(uint32 topology, ObjProgram program)
 			logLine("object pipeline cache is full (%d) for program %d; later states reuse the first\n",
 			        OBJ_PIPE_MAX, (int)program);
 		}
-		return cache[0].pipeline;
+		return scene ? cache[0].scenePipeline : cache[0].pipeline;
 	}
-	VkPipeline pipeline = createObjectPipeline(&key, program);
+	VkPipeline pipeline = createObjectPipeline(&key, program,
+	                                           scene ? vk.scenePass : vk.renderPass);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 	cache[*count].key = key;
-	cache[*count].pipeline = pipeline;
+	cache[*count].pipeline = scene ? VK_NULL_HANDLE : pipeline;
+	cache[*count].scenePipeline = scene ? pipeline : VK_NULL_HANDLE;
 	(*count)++;
 	return pipeline;
 }
@@ -1347,11 +1364,16 @@ objClose(void)
 	if(vk.dev == VK_NULL_HANDLE)
 		return;
 	for(uint32 program = 0; program < NUM_OBJ_PROGRAMS; program++){
-		for(uint32 i = 0; i < numPipes[program]; i++)
+		for(uint32 i = 0; i < numPipes[program]; i++){
 			if(pipes[program][i].pipeline){
 				vkDestroyPipeline(vk.dev, pipes[program][i].pipeline, nil);
 				pipes[program][i].pipeline = VK_NULL_HANDLE;
 			}
+			if(pipes[program][i].scenePipeline){
+				vkDestroyPipeline(vk.dev, pipes[program][i].scenePipeline, nil);
+				pipes[program][i].scenePipeline = VK_NULL_HANDLE;
+			}
+		}
 		numPipes[program] = 0;
 	}
 	if(objVS){ vkDestroyShaderModule(vk.dev, objVS, nil); objVS = VK_NULL_HANDLE; }

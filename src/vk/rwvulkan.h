@@ -474,6 +474,47 @@ bool32 objBeginAtomic(Atomic *atomic);
 void objDrawMesh(InstanceDataHeader *header, InstanceMesh *mesh);
 void objEndAtomic(void);
 
+// --- Coral's HDR frame -----------------------------------------------------
+//
+// The scene is drawn into a floating point target and resolved onto the swap
+// chain image at the end of the world: exposure, Coral's tone curve and the
+// display encoding. This is the Direct3D 12 pair (hdrBeginScene/hdrEndScene,
+// d3d12/rwd3d12.h) with one difference that Vulkan insists on - the target is
+// not bound at frame begin but when the game says the scene starts, because the
+// frame's first pass is opened by whichever camera begins first.
+//
+// Between the two calls every draw that targets the window lands in a
+// R16G16B16A16_SFLOAT image instead of the swap chain's, and the pass that
+// holds it shares the window's own depth attachment. The call after
+// hdrEndScene - the HUD, the radar, the fonts, the fade - draws into the swap
+// chain image, which the resolve has just written, and is never curved.
+struct HdrParams
+{
+	float exposure;		// the linear multiplier the resolve applies first
+	float bloom;		// accepted and unused: no bloom pass on this backend
+	int32 toneMap;		// 0 none, 1 ACES, 2 Reinhard (CoralHDR::TONEMAP_*)
+	float white;		// the curve's white point
+};
+
+// Opens the float target for this frame. False when there is no device or the
+// target could not be created, in which case the frame stays on the swap chain
+// and the game's shaders must go on writing display values - that is what
+// hdrAvailable answers.
+bool32 hdrBeginScene(void);
+// Closes the scene pass and resolves it onto the swap chain image with the
+// numbers above, leaving the window pass to load what the resolve wrote. A
+// frame that opened no scene pass resolves nothing.
+void hdrEndScene(const HdrParams *params);
+// True between the two calls.
+bool32 hdrActive(void);
+// Whether this backend can run a float frame: a device, a valid swap chain and
+// a target that could be made. The game reports this beside its own setting so
+// that a shader never writes linear values into an LDR image.
+bool32 hdrAvailable(void);
+// The frame size changed. The target is rebuilt with the swap chain, so this
+// only marks the current one stale.
+void hdrResize(void);
+
 // The Neo vehicle pipe: an object pipeline that draws the engine's lit pass with
 // the reflection this frame rendered. The game (NeoPipes) owns the pipeline and
 // its lifetime, and hands it the camera texture to sample.

@@ -136,6 +136,15 @@ struct DeviceState
 	// A camera texture's own pass: colour out in SHADER_READ_ONLY_OPTIMAL, so
 	// the next draw can sample the reflection in the same command buffer.
 	VkRenderPass offscreenPass;
+	// Coral's HDR frame: the float scene pass, the same pass reopened after an
+	// offscreen camera has closed it, and the resolve onto the swap chain. The
+	// scene pass differs from the window's in its colour format only
+	// (R16G16B16A16_SFLOAT), which is enough that a pipeline built for one is
+	// not compatible with the other: every pipeline cache keeps a second entry
+	// for these two.
+	VkRenderPass scenePass;
+	VkRenderPass sceneLoadPass;
+	VkRenderPass resolvePass;
 	uint32 passGeneration;	// bumps when the passes above are rebuilt
 	VkFramebuffer framebuffers[MAX_SWAPCHAIN_IMAGES];
 	VkFramebuffer loadFramebuffers[MAX_SWAPCHAIN_IMAGES];
@@ -255,6 +264,35 @@ struct DeviceState
 	uint32 passImage;
 	uint64 frameSubmits;
 	uint64 copySubmits;
+
+	// --- Coral's HDR frame ------------------------------------------------
+	// The scene colour is one image per in-flight slot, not one image: two
+	// frames can be in flight, and a single image would be written by the frame
+	// that is recording while the other frame's resolve still reads it. The
+	// depth is *not* duplicated - the scene pass shares the window's per-swap-
+	// image depth (vk.depth[imageIndex]), because the AO snapshot copy and the
+	// 2D that follows the resolve both read the window's depth and would find a
+	// private scene depth empty.
+	VkImage sceneImage[NUM_BUFFERS];
+	VkDeviceMemory sceneMemory[NUM_BUFFERS];
+	VkImageView sceneView[NUM_BUFFERS];
+	// The scene framebuffer pairs a slot's colour with one swap image's depth,
+	// so there is one per pair; the resolve framebuffer is the swap image's
+	// colour alone and its pass has no depth attachment at all.
+	VkFramebuffer sceneFramebuffers[NUM_BUFFERS][MAX_SWAPCHAIN_IMAGES];
+	VkFramebuffer resolveFramebuffers[MAX_SWAPCHAIN_IMAGES];
+	VkExtent2D sceneExtent;
+	uint32 sceneGeneration;	// the swap chain generation the images were made for
+	bool32 sceneReady;	// the images exist and match sceneExtent
+	bool32 sceneOpen;	// between hdrBeginScene and hdrEndScene
+	bool32 sceneOpened;	// the scene pass has been opened this frame
+	bool32 sceneBroken;	// a target could not be made: do not try again
+	bool32 passScene;	// the open pass is a scene pass
+	uint32 hdrFrames;	// frames that opened a scene target
+	uint32 hdrResolves;	// frames that resolved one
+	VkPipeline resolvePipeline;
+	VkShaderModule resolveVS;
+	VkShaderModule resolvePS;
 	// Meshes drawn this frame with an albedo view and without one. A frame
 	// whose world went black but kept one magenta quad lost the textured
 	// path, and these two say whether the raster or its view was missing.

@@ -63,6 +63,10 @@ enum { IM2D_PIPE_MAX = 48 };
 
 static Im2DKey pipeKeys[IM2D_PIPE_MAX];
 static VkPipeline pipeCache[IM2D_PIPE_MAX];
+// The same state for Coral's float scene pass, which Vulkan calls incompatible
+// with the window's: its colour format is the float target. Built on demand, so
+// a run whose [Coral] Hdr is off never creates one.
+static VkPipeline pipeCacheScene[IM2D_PIPE_MAX];
 static uint32 numIm2DPipes;
 
 enum { NUM_TOPOLOGIES = 6 };
@@ -204,7 +208,7 @@ createSamplers(void)
 }
 
 static VkPipeline
-createPipelineFor(const Im2DKey *key)
+createPipelineFor(const Im2DKey *key, VkRenderPass pass)
 {
 	VkPrimitiveTopology topology = topologyTable[key->topology];
 
@@ -337,7 +341,7 @@ createPipelineFor(const Im2DKey *key)
 	info.pColorBlendState = &colourBlend;
 	info.pDynamicState = &dynamicInfo;
 	info.layout = vk.pipeLayout;
-	info.renderPass = vk.renderPass;
+	info.renderPass = pass;
 	info.subpass = 0;
 
 	VkPipeline pipeline = VK_NULL_HANDLE;
@@ -382,6 +386,7 @@ pipelineFor(VkPrimitiveTopology topology, uint32 srcBlend, uint32 dstBlend,
 	alphaFactorsFor(srcBlend, dstBlend, &key.srcAlpha, &key.dstAlpha);
 	key.zTest = zTest ? 1 : 0;
 	key.zWrite = zWrite ? 1 : 0;
+	bool32 scene = vk.passScene != 0;
 
 	for(uint32 i = 0; i < numIm2DPipes; i++)
 		if(pipeKeys[i].topology == key.topology &&
@@ -390,8 +395,13 @@ pipelineFor(VkPrimitiveTopology topology, uint32 srcBlend, uint32 dstBlend,
 		   pipeKeys[i].srcAlpha == key.srcAlpha &&
 		   pipeKeys[i].dstAlpha == key.dstAlpha &&
 		   pipeKeys[i].zTest == key.zTest &&
-		   pipeKeys[i].zWrite == key.zWrite)
-			return pipeCache[i];
+		   pipeKeys[i].zWrite == key.zWrite){
+			VkPipeline &slot = scene ? pipeCacheScene[i] : pipeCache[i];
+			if(slot == VK_NULL_HANDLE)
+				slot = createPipelineFor(&key,
+				                         scene ? vk.scenePass : vk.renderPass);
+			return slot;
+		}
 
 	if(numIm2DPipes >= IM2D_PIPE_MAX){
 		static bool32 said;
@@ -401,11 +411,13 @@ pipelineFor(VkPrimitiveTopology topology, uint32 srcBlend, uint32 dstBlend,
 		}
 		return VK_NULL_HANDLE;
 	}
-	VkPipeline pipeline = createPipelineFor(&key);
+	VkPipeline pipeline = createPipelineFor(&key,
+	                                        scene ? vk.scenePass : vk.renderPass);
 	if(pipeline == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 	pipeKeys[numIm2DPipes] = key;
-	pipeCache[numIm2DPipes] = pipeline;
+	pipeCache[numIm2DPipes] = scene ? VK_NULL_HANDLE : pipeline;
+	pipeCacheScene[numIm2DPipes] = scene ? pipeline : VK_NULL_HANDLE;
 	numIm2DPipes++;
 	return pipeline;
 }
@@ -451,6 +463,10 @@ destroyPipelines(void)
 		if(pipeCache[i]){
 			vkDestroyPipeline(vk.dev, pipeCache[i], nil);
 			pipeCache[i] = VK_NULL_HANDLE;
+		}
+		if(pipeCacheScene[i]){
+			vkDestroyPipeline(vk.dev, pipeCacheScene[i], nil);
+			pipeCacheScene[i] = VK_NULL_HANDLE;
 		}
 	}
 	numIm2DPipes = 0;
