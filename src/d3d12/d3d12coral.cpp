@@ -554,6 +554,18 @@ float4 PSMain(VSOut input) : SV_Target
 			float fres = 0.04 + 0.96*pow(1.0 - NoV, 5.0);
 			lit += gloss*glossMul*fres*(env + sunColor.rgb*NoL);
 		}
+		// Views 16-18 are the albedo stage's three numbers, in the order the
+		// shader applies them: the vertex colour (Vice City's baked prelight, a
+		// tint on the albedo), the texture sample, and their product. They exist
+		// because one backend's albedo stage measures 1.3x the other's and these
+		// are the only inputs that could differ.
+		if(debugView > 19.5 && debugView < 22.5){
+			float3 baseLinear = ToLinear(base);
+			float3 term = debugView < 20.5 ? saturate(input.color.rgb)
+			              : debugView < 21.5 ? baseLinear
+			              : ToSrgb(min(albedo, float3(1.0, 1.0, 1.0)));
+			return float4(min(term, float3(1.0, 1.0, 1.0)), 1.0);
+		}
 		if(debugView > 14.5 && debugView < 16.5){
 			float3 term = debugView < 15.5
 			              ? float3(NoL, occlusionAmount, 0.0)
