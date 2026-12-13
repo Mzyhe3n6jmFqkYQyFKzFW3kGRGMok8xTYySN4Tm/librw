@@ -2195,6 +2195,24 @@ hdrFrameBegin(void)
 	if(!hdrEnsureTargets() || !hdrCreatePipeline())
 		return 0;
 
+	// Once a second: the frame's own handles and formats beside the slots the AO
+	// path has taken. A toggle that changes the picture while the shading samples
+	// nothing from it can be a re-created target (a format change brightens
+	// without any binding moving) or a heap index the frame's passes assume is
+	// theirs. Four fields, so the two runs can be diffed.
+	{
+		static uint32 lastLog;
+		uint32 now = (uint32)GetTickCount64();
+		if(now - lastLog > 1000){
+			lastLog = now;
+			printf("d12 frame: depth %p dsvfmt %d | rtv %p fmt %d scene %p\n",
+			       (void *)d12.depth, (int)DXGI_FORMAT_D32_FLOAT,
+			       (void *)d12.sceneRTV.ptr,
+			       (int)DXGI_FORMAT_R16G16B16A16_FLOAT, (void *)hdr.scene);
+			fflush(stdout);
+		}
+	}
+
 	hdrBarrier(hdr.scene, &hdr.sceneState,
 	           D3D12_RESOURCE_STATE_RENDER_TARGET);
 	D3D12_CPU_DESCRIPTOR_HANDLE dsv =
