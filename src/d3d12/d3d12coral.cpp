@@ -559,6 +559,13 @@ float4 PSMain(VSOut input) : SV_Target
 		// tint on the albedo), the texture sample, and their product. They exist
 		// because one backend's albedo stage measures 1.3x the other's and these
 		// are the only inputs that could differ.
+		// A marker, not a measurement: view 30 paints magenta. It exists so "is
+		// the debug branch in the running module at all" has an answer that does
+		// not depend on a value being subtle - a view that is in the source and
+		// not in the module reads as "the scene is dark", and only a marker tells
+		// the two apart.
+		if(debugView > 29.5 && debugView < 30.5)
+			return float4(1.0, 0.0, 1.0, 1.0);
 		if(debugView > 19.5 && debugView < 22.5){
 			float3 baseLinear = ToLinear(base);
 			float3 term = debugView < 20.5 ? saturate(input.color.rgb)
