@@ -422,6 +422,11 @@ void frameStats(uint64 *passes, uint64 *presented, uint64 *withoutPass,
 // these two say whether the raster or its view was the one that went missing.
 void textureStats(uint64 *textured, uint64 *untextured, uint32 *albedoNil);
 
+// One line per material the first time it is drawn: the albedo raster the draw
+// bound and the raster the material owns. The same pointer twice means the
+// table's albedo override is loaded and never used.
+void objLogAlbedoBinding(const char *name, void *bound, void *owned);
+
 // The shaded pass's alpha test at runtime: a leaf card is discarded below 0x80
 // with blending off and depth write on when this is on, and drawn the old way
 // (blended over whatever is behind it) when it is off. One launch can then

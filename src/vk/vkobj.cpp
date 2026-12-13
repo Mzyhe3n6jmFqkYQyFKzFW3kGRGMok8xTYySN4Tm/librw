@@ -736,6 +736,14 @@ frameStats(uint64 *passes, uint64 *presented, uint64 *withoutPass,
 }
 
 void
+objLogAlbedoBinding(const char *name, void *bound, void *owned)
+{
+	logLine("coral albedo binding: %s bound %p owned %p %s\n",
+	        name ? name : "(none)", bound, owned,
+	        bound == owned ? "SAME - the override is not bound" : "override");
+}
+
+void
 textureStats(uint64 *textured, uint64 *untextured, uint32 *albedoNil)
 {
 	if(textured) *textured = vk.texturedMeshes;
