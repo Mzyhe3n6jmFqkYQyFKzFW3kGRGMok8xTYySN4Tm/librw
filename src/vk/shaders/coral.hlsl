@@ -419,6 +419,11 @@ float4 PSMain(VSOut input) : SV_Target
 			float fres = 0.04 + 0.96*pow(1.0 - NoV, 5.0);
 			lit += gloss*glossMul*fres*(env + sunColor.rgb*NoL);
 		}
+		// A marker that cannot be the HUD: view 1 paints the shaded surface magenta.
+		// If a frame with view 1 is not magenta, this block is not in the module that
+		// draws the world, whatever the source says.
+		if(debugView > 0.5 && debugView < 1.5)
+			return float4(1.0, 0.0, 1.0, 1.0);
 		if(debugView > 8.5 && debugView < 15.5){
 			float3 term = debugView < 9.5 ? termAmb
 			              : debugView < 10.5 ? termSun
