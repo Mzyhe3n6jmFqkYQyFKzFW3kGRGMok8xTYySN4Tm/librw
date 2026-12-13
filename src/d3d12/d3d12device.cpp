@@ -90,6 +90,13 @@ addVideoMode(int32 width, int32 height, uint32 flags)
 		   videoModes[i].height == height &&
 		   videoModes[i].flags == flags)
 			return;	// the refresh rate is not part of a mode's identity here
+	// A size is one entry. Entry 0 is the window itself, so the desktop's
+	// size is already there and a second row for it would be the same choice
+	// twice - the game's menu lists every entry, and two identical rows read
+	// as a bug.
+	if(flags != 0 && numVideoModes > 0 &&
+	   videoModes[0].width == width && videoModes[0].height == height)
+		return;
 	if(numVideoModes >= MAX_VIDEO_MODES)
 		return;
 

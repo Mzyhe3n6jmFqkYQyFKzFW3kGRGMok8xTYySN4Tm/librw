@@ -56,6 +56,20 @@ uint64 drawnTriangles;
 // presents an image nobody wrote, which is a flat frame with no other trace.
 uint64 windowPasses;
 
+// The mode list the game's resolution menu reads. Vulkan has no exclusive mode,
+// so every entry is a window size and the swap chain follows the window; the
+// list exists because a list of one placeholder is a game that cannot be asked
+// to run at anything but the size its window happened to be.
+enum { MAX_VIDEO_MODES = 128 };
+struct VideoModeEntry
+{
+	int32 width, height;
+	uint32 flags;
+};
+static VideoModeEntry videoModes[MAX_VIDEO_MODES];
+static int32 numVideoModes;
+static int32 currentVideoMode;
+
 static VkDebugUtilsMessengerEXT messenger;
 static FILE *logFile;
 
@@ -790,11 +804,18 @@ updateTargetSize(void)
 	if(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.phys, vk.surface, &caps) != VK_SUCCESS)
 		return;
 
+	// What the swap chain is, against what the frame wants. The surface's own
+	// currentExtent is the window's size, not the swap chain's: comparing the
+	// frame against that reported "nothing to do" while a 640x480 swap chain sat
+	// in a 2560x1440 window, and the front end showed the top-left corner of its
+	// frame magnified instead of the menu. The extent is only a clamp.
 	int32 haveW = (int32)vk.extent.width;
 	int32 haveH = (int32)vk.extent.height;
 	if(caps.currentExtent.width != 0xFFFFFFFF){
-		haveW = (int32)caps.currentExtent.width;
-		haveH = (int32)caps.currentExtent.height;
+		if(w > (int32)caps.currentExtent.width)
+			w = (int32)caps.currentExtent.width;
+		if(h > (int32)caps.currentExtent.height)
+			h = (int32)caps.currentExtent.height;
 	}
 	if(w == haveW && h == haveH && vk.swapchainValid)
 		return;
@@ -2541,6 +2562,101 @@ releaseAll(void)
 	deviceInfo.real = 0;
 }
 
+// The monitor's own modes, so the game's resolution menu offers the sizes the
+// display actually has. The windowed entry (index 0) is the desktop: that is
+// what "windowed" means on every other backend, and a pair of runs is only
+// comparable when both halves come out the same size.
+static void
+addVideoMode(int32 width, int32 height, uint32 flags)
+{
+	if(width <= 0 || height <= 0)
+		return;
+	for(int32 i = 0; i < numVideoModes; i++)
+		if(videoModes[i].width == width &&
+		   videoModes[i].height == height &&
+		   videoModes[i].flags == flags)
+			return;
+	// A size is one entry. Entry 0 is the window itself, so the desktop's size is
+	// already there and a second row for it would be the same choice twice.
+	if(flags != 0 && numVideoModes > 0 &&
+	   videoModes[0].width == width && videoModes[0].height == height)
+		return;
+	if(numVideoModes >= MAX_VIDEO_MODES)
+		return;
+
+	// Sorted by size, keeping entry 0 (the windowed one) where it is: the game
+	// looks for "the largest mode that is not larger than what was asked for",
+	// which only means something on an ordered list.
+	int32 at = numVideoModes;
+	while(at > 1 && (videoModes[at-1].width > width ||
+	                 (videoModes[at-1].width == width &&
+	                  videoModes[at-1].height > height))){
+		videoModes[at] = videoModes[at-1];
+		at--;
+	}
+	videoModes[at].width = width;
+	videoModes[at].height = height;
+	videoModes[at].flags = flags;
+	numVideoModes++;
+}
+
+static void
+buildVideoModeList(void *window)
+{
+	numVideoModes = 0;
+	currentVideoMode = 0;
+
+	int32 desktopW = GetSystemMetrics(SM_CXSCREEN);
+	int32 desktopH = GetSystemMetrics(SM_CYSCREEN);
+
+	HMONITOR target = MonitorFromWindow(window != nil ? (HWND)window : nil,
+	                                    MONITOR_DEFAULTTOPRIMARY);
+	if(target != nil){
+		MONITORINFO info;
+		memset(&info, 0, sizeof(info));
+		info.cbSize = sizeof(info);
+		if(GetMonitorInfoA(target, &info)){
+			int32 w = info.rcMonitor.right - info.rcMonitor.left;
+			int32 h = info.rcMonitor.bottom - info.rcMonitor.top;
+			if(w > 0 && h > 0){
+				desktopW = w;
+				desktopH = h;
+			}
+		}
+	}
+
+	videoModes[0].width = desktopW;
+	videoModes[0].height = desktopH;
+	videoModes[0].flags = 0;
+	numVideoModes = 1;
+
+	// The display's list is not guaranteed to contain the resolution it is
+	// running at, so entry 0 (the window's own size) is what the game asks
+	// for at the desktop size; addVideoMode keeps that size out of the list
+	// below so the menu has one row per size.
+
+	// Every mode the monitor offers. The exclusive flag is the one the game's
+	// menu lists (that is what its resolution list has always meant); here it
+	// only says "a size the game may size its window to".
+	DEVMODEW dm;
+	memset(&dm, 0, sizeof(dm));
+	dm.dmSize = sizeof(dm);
+	for(DWORD i = 0; EnumDisplaySettingsExW(nil, i, &dm, 0); i++){
+		if(dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480)
+			continue;
+		addVideoMode((int32)dm.dmPelsWidth, (int32)dm.dmPelsHeight,
+		             VIDEOMODEEXCLUSIVE);
+	}
+
+	if(numVideoModes == 1)
+		addVideoMode(640, 480, VIDEOMODEEXCLUSIVE);	// a display with no list
+
+	logLine("video modes: %d (%dx%d windowed, %d exclusive, largest %dx%d)\n",
+	        numVideoModes, videoModes[0].width, videoModes[0].height,
+	        numVideoModes - 1, videoModes[numVideoModes-1].width,
+	        videoModes[numVideoModes-1].height);
+}
+
 static bool32
 openDevice(void *window, int32 width, int32 height)
 {
@@ -2775,6 +2891,7 @@ openDevice(void *window, int32 width, int32 height)
 	deviceInfo.real = 1;
 	deviceInfo.window = window;
 	vk.real = true;
+	buildVideoModeList(window);
 	logLine("adapter %s vendor 0x%04x device 0x%04x api %u.%u.%u validation %d\n",
 	        deviceInfo.adapter, deviceInfo.vendorId, deviceInfo.deviceId,
 	        (deviceInfo.apiVersion >> 22) & 0x7F,
@@ -2835,21 +2952,35 @@ deviceSystem(DeviceReq req, void *arg, int32 n)
 		return 1;
 
 	case DEVICEGETNUMVIDEOMODES:
-		return 1;
+		return numVideoModes > 0 ? numVideoModes : 1;
 
 	case DEVICEGETCURRENTVIDEOMODE:
-		return 0;
+		return currentVideoMode;
 
 	case DEVICESETVIDEOMODE:
-		return n == 0;
+		if(numVideoModes > 0 && (n < 0 || n >= numVideoModes))
+			return 0;
+		if(numVideoModes > 0)
+			currentVideoMode = n;
+		return 1;
 
 	case DEVICEGETVIDEOMODEINFO:
 		if(arg == nil)
 			return 0;
-		((VideoMode*)arg)->width = (int32)vk.extent.width;
-		((VideoMode*)arg)->height = (int32)vk.extent.height;
-		((VideoMode*)arg)->depth = 32;
-		((VideoMode*)arg)->flags = 0;	// windowed; the swap chain is not exclusive
+		if(numVideoModes > 0){
+			if(n < 0 || n >= numVideoModes)
+				return 0;
+			((VideoMode*)arg)->width = videoModes[n].width;
+			((VideoMode*)arg)->height = videoModes[n].height;
+			((VideoMode*)arg)->depth = 32;
+			((VideoMode*)arg)->flags = videoModes[n].flags;
+		}else{
+			// No device: the counted path still has to answer with something.
+			((VideoMode*)arg)->width = vk.extent.width > 0 ? (int32)vk.extent.width : 640;
+			((VideoMode*)arg)->height = vk.extent.height > 0 ? (int32)vk.extent.height : 480;
+			((VideoMode*)arg)->depth = 32;
+			((VideoMode*)arg)->flags = 0;
+		}
 		return 1;
 
 	case DEVICEGETMAXMULTISAMPLINGLEVELS:
