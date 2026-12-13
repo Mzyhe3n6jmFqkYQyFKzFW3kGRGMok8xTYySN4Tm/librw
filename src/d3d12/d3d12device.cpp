@@ -479,6 +479,7 @@ createSwapchain(void *window, int32 width, int32 height)
 
 	d12.width = width;
 	d12.height = height;
+	d12.window = window;
 	return 1;
 }
 
@@ -559,6 +560,37 @@ createTargets(void)
 	d12.dev->CreateShaderResourceView(d12.depth, &srv, srvCpu(d12.depthSrv));
 	d12.depthState = (int32)D3D12_RESOURCE_STATE_DEPTH_WRITE;
 	return 1;
+}
+
+/*
+ * The two sizes a frame is presented from. The client area is what the
+ * compositor shows; the swap chain is what the frame was drawn at. They agree
+ * unless something moved the window after the swap chain was created, and then
+ * the strip between them was never drawn.
+ */
+void
+FrameClientSize(int32 *width, int32 *height)
+{
+	*width = 0;
+	*height = 0;
+	if(!d12.real || d12.window == nil)
+		return;
+	RECT client;
+	if(GetClientRect((HWND)d12.window, &client)){
+		*width = client.right - client.left;
+		*height = client.bottom - client.top;
+	}
+}
+
+void
+FrameSwapchainSize(int32 *width, int32 *height)
+{
+	*width = 0;
+	*height = 0;
+	if(!d12.real || !d12.swapchainValid)
+		return;
+	*width = d12.width;
+	*height = d12.height;
 }
 
 void

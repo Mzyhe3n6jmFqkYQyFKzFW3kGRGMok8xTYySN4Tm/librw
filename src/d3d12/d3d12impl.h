@@ -142,6 +142,10 @@ struct DeviceState
 
 	int32 width;
 	int32 height;
+	// The window the swap chain belongs to. Kept so a shutter can read the
+	// client area back: a client narrower than the swap chain presents an
+	// undrawn strip, and the two sizes have to be comparable per frame.
+	void *window;
 	int32 backbufferIndex;
 	LARGE_INTEGER frameStart;
 	D3D12_CPU_DESCRIPTOR_HANDLE currentRTV;

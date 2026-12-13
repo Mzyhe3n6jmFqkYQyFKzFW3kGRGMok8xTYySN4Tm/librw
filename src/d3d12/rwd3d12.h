@@ -396,6 +396,12 @@ void hdrNoteSceneDraw(void);
 // Coral's shaded one and the default one, because the world can take either.
 uint32 WorldDrawsThisFrame(void);
 uint32 WorldDrawsLastFrame(void);
+// The two sizes a frame is presented from: the window's client area and the
+// swap chain. They are the same unless something moved the window after launch,
+// and a client narrower than the swap chain presents an undrawn strip - the
+// defect that reads as an empty frame. Both are 0 when there is no device.
+void FrameClientSize(int32 *width, int32 *height);
+void FrameSwapchainSize(int32 *width, int32 *height);
 void NoteDefaultDraw(void);
 // The frame's vertex-ring use, in bytes: peak of the frame and the per-frame
 // capacity, and how many times a frame's region ran out and restarted. A ring
