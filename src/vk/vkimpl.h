@@ -13,13 +13,24 @@
 #error "RW_VULKAN needs the Vulkan SDK: set VULKAN_SDK to its root, or pass --vulkandir=PATH, and regenerate the project files."
 #endif
 
+// The surface this backend presents to belongs to the platform, and the host
+// owns the window either way: a plain HWND on Windows - Direct3D 9 only happens
+// to be the API that created it - and on X11 a Display and the Window made on
+// it. Both reach openDevice through EngineOpenParams, and the one place that
+// turns them into a VkSurfaceKHR is createSurface() in vkdevice.cpp.
+#ifdef _WIN32
 #include <windows.h>
-
-// The win32 surface is the one this backend presents to: the game's host owns
-// a plain HWND, and Direct3D 9 only happens to be the API that created it.
 #define VK_USE_PLATFORM_WIN32_KHR
+#else
+#include <X11/Xlib.h>
+#define VK_USE_PLATFORM_XLIB_KHR
+#endif
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
 #include <vulkan/vulkan_win32.h>
+#else
+#include <vulkan/vulkan_xlib.h>
+#endif
 
 #include "rwvulkan.h"
 
@@ -312,7 +323,10 @@ struct DeviceState
 	uint32 vertexRingResets;
 	uint32 constRingResets;
 
-	LARGE_INTEGER frameStart;
+	// When beginFrame started this frame, in nowMs()'s own milliseconds; zero
+	// when no frame is running. The tick a platform counts in (QPC on Windows,
+	// CLOCK_MONOTONIC here) stays inside nowMs, so nothing else has to know.
+	double frameStart;
 };
 
 extern DeviceState vk;

@@ -479,7 +479,7 @@ waitForUploads(void)
 	flushUploads();
 }
 
-static bool32
+bool32
 beginUploads(void)
 {
 	if(vk.uploadOpen)

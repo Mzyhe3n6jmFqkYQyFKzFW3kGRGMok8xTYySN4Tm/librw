@@ -17,7 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <assert.h>
+#include <time.h>
 
 #include "../rwbase.h"
 #include "../rwplg.h"
@@ -97,13 +99,52 @@ logLine(const char *fmt, ...)
 	}
 }
 
+// Milliseconds on the platform's monotonic clock. The tick it counts in stays
+// here: QueryPerformanceCounter on Windows, CLOCK_MONOTONIC on POSIX. Only the
+// frame timer uses it, so a millisecond double is the whole interface.
 static double
 nowMs(void)
 {
+#ifdef _WIN32
 	LARGE_INTEGER f, c;
 	QueryPerformanceFrequency(&f);
 	QueryPerformanceCounter(&c);
 	return (double)c.QuadPart * 1000.0/(double)f.QuadPart;
+#else
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1.0e6;
+#endif
+}
+
+// The window's client area, in pixels: the surface's size before a camera has
+// one. The window is the host's, so the platform is the one that can measure
+// it - GetClientRect on Windows, the window's own geometry on X11, where the
+// display the surface was made on is the connection to ask.
+static bool32
+clientArea(void *window, int32 *width, int32 *height)
+{
+#ifdef _WIN32
+	HWND hwnd = (HWND)window;
+	RECT r;
+	if(hwnd && GetClientRect(hwnd, &r) &&
+	   r.right > r.left && r.bottom > r.top){
+		*width = (int32)(r.right - r.left);
+		*height = (int32)(r.bottom - r.top);
+		return 1;
+	}
+#else
+	Display *dpy = (Display*)deviceInfo.display;
+	XWindowAttributes attr;
+	if(dpy && window &&
+	   XGetWindowAttributes(dpy, (Window)(uintptr_t)window, &attr) &&
+	   attr.width > 0 && attr.height > 0){
+		*width = attr.width;
+		*height = attr.height;
+		return 1;
+	}
+#endif
+	return 0;
 }
 
 void
@@ -919,13 +960,10 @@ updateTargetSize(void)
 		w = cam->frameBuffer->width;
 		h = cam->frameBuffer->height;
 	}else{
-		HWND hwnd = (HWND)deviceInfo.window;
-		RECT r;
-		if(hwnd && GetClientRect(hwnd, &r)){
-			if(r.right - r.left > 0 && r.bottom - r.top > 0){
-				w = r.right - r.left;
-				h = r.bottom - r.top;
-			}
+		int32 cw, ch;
+		if(clientArea(deviceInfo.window, &cw, &ch)){
+			w = cw;
+			h = ch;
 		}
 	}
 	if(w <= 0 || h <= 0)
@@ -1093,9 +1131,7 @@ beginFrame(void)
 	if(!vk.real)
 		return;
 	beginFrameFor();
-	LARGE_INTEGER c;
-	QueryPerformanceCounter(&c);
-	vk.frameStart = c;
+	vk.frameStart = nowMs();
 }
 
 // A camera texture's framebuffer and depth attachment, made on first use and
@@ -2591,12 +2627,8 @@ present(uint32 flags)
 		onDeviceLost((int32)r);
 	}
 
-	if(vk.frameStart.QuadPart){
-		LARGE_INTEGER c, f;
-		QueryPerformanceCounter(&c);
-		QueryPerformanceFrequency(&f);
-		lastFrameMs = (double)(c.QuadPart - vk.frameStart.QuadPart)*1000.0/(double)f.QuadPart;
-	}
+	if(vk.frameStart > 0.0)
+		lastFrameMs = nowMs() - vk.frameStart;
 
 	// Once a second, the numbers a frame carries: how many presented, how long
 	// the CPU spent in them, what was drawn, and whether validation has said
@@ -3282,11 +3314,12 @@ addVideoMode(int32 width, int32 height, uint32 flags)
 }
 
 static void
-buildVideoModeList(void *window)
+buildVideoModeList(void *display, void *window)
 {
 	numVideoModes = 0;
 	currentVideoMode = 0;
 
+#ifdef _WIN32
 	int32 desktopW = GetSystemMetrics(SM_CXSCREEN);
 	int32 desktopH = GetSystemMetrics(SM_CYSCREEN);
 
@@ -3305,6 +3338,25 @@ buildVideoModeList(void *window)
 			}
 		}
 	}
+#else
+	// X11's own answer to the desktop size: the screen the window is on. The
+	// list below is the sizes a window can be given, and it is written down
+	// rather than read from the display because every mode a monitor offers
+	// is XRandR's business, and a backend that only has to present a frame
+	// should not need a second extension to name a window's size. The
+	// desktop's own size is entry 0, so the size the display runs at is always
+	// one the game can pick.
+	int32 desktopW = 640, desktopH = 480;
+	Display *dpy = (Display*)display;
+	if(dpy != nil){
+		int32 screen = DefaultScreen(dpy);
+		if(XDisplayWidth(dpy, screen) > 0 && XDisplayHeight(dpy, screen) > 0){
+			desktopW = XDisplayWidth(dpy, screen);
+			desktopH = XDisplayHeight(dpy, screen);
+		}
+	}
+	(void)window;
+#endif
 
 	videoModes[0].width = desktopW;
 	videoModes[0].height = desktopH;
@@ -3319,6 +3371,7 @@ buildVideoModeList(void *window)
 	// Every mode the monitor offers. The exclusive flag is the one the game's
 	// menu lists (that is what its resolution list has always meant); here it
 	// only says "a size the game may size its window to".
+#ifdef _WIN32
 	DEVMODEW dm;
 	memset(&dm, 0, sizeof(dm));
 	dm.dmSize = sizeof(dm);
@@ -3328,6 +3381,22 @@ buildVideoModeList(void *window)
 		addVideoMode((int32)dm.dmPelsWidth, (int32)dm.dmPelsHeight,
 		             VIDEOMODEEXCLUSIVE);
 	}
+#else
+	// The sizes a window is normally given, up to the desktop's own. Which of
+	// them the monitor has a real mode for is a question for XRandR, and a
+	// window on a desktop larger than any mode still presents: the swap chain
+	// follows the window, not a mode.
+	static const int32 windowSizes[][2] = {
+		{ 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 },
+		{ 1280, 1024 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 },
+		{ 1680, 1050 }, { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 },
+	};
+	for(uint32 i = 0; i < sizeof(windowSizes)/sizeof(windowSizes[0]); i++){
+		if(windowSizes[i][0] > desktopW || windowSizes[i][1] > desktopH)
+			continue;
+		addVideoMode(windowSizes[i][0], windowSizes[i][1], VIDEOMODEEXCLUSIVE);
+	}
+#endif
 
 	if(numVideoModes == 1)
 		addVideoMode(640, 480, VIDEOMODEEXCLUSIVE);	// a display with no list
@@ -3338,12 +3407,81 @@ buildVideoModeList(void *window)
 	        videoModes[numVideoModes-1].height);
 }
 
+// Whether the driver offers an instance extension, asked before the instance
+// exists because that is the only moment the question can be answered. A
+// driver without the platform's surface extension can still be opened; the
+// surface is what fails, and it should say so in one line instead of
+// VK_ERROR_EXTENSION_NOT_PRESENT with no context.
+// POSIX only: the Windows arm knows its surface extension is there, because
+// the SDK it compiled against is the one the driver was installed with.
+#ifndef _WIN32
 static bool32
-openDevice(void *window, int32 width, int32 height)
+instanceExtensionAvailable(const char *name)
+{
+	uint32 count = 0;
+	if(vkEnumerateInstanceExtensionProperties(nil, &count, nil) != VK_SUCCESS ||
+	   count == 0)
+		return 0;
+	VkExtensionProperties *props =
+		(VkExtensionProperties*)malloc(sizeof(VkExtensionProperties)*count);
+	if(props == nil)
+		return 0;
+	bool32 found = 0;
+	if(vkEnumerateInstanceExtensionProperties(nil, &count, props) == VK_SUCCESS){
+		for(uint32 i = 0; i < count; i++)
+			if(strcmp(props[i].extensionName, name) == 0){
+				found = 1;
+				break;
+			}
+	}
+	free(props);
+	return found;
+}
+#endif
+
+// The surface, from the native handles the host named. One function with one
+// arm per window system, so a second one - Wayland's wl_display and
+// wl_surface next - is an arm here and not a second copy of the device setup.
+static bool32
+createSurface(void *display, void *window)
+{
+	VkResult r;
+#ifdef _WIN32
+	VkWin32SurfaceCreateInfoKHR info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+	info.hinstance = GetModuleHandle(NULL);
+	info.hwnd = (HWND)window;
+	r = vkCreateWin32SurfaceKHR(vk.instance, &info, nil, &vk.surface);
+	if(r != VK_SUCCESS){
+		logLine("vkCreateWin32SurfaceKHR failed: %d\n", (int)r);
+		return 0;
+	}
+#else
+	if(display == nil || window == nil){
+		logLine("no X11 display or window: the host has to pass both\n");
+		return 0;
+	}
+	VkXlibSurfaceCreateInfoKHR info;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+	info.dpy = (Display*)display;
+	info.window = (Window)(uintptr_t)window;
+	r = vkCreateXlibSurfaceKHR(vk.instance, &info, nil, &vk.surface);
+	if(r != VK_SUCCESS){
+		logLine("vkCreateXlibSurfaceKHR failed: %d\n", (int)r);
+		return 0;
+	}
+#endif
+	return 1;
+}
+
+static bool32
+openDevice(void *display, void *window, int32 width, int32 height)
 {
 	if(logFile == nil)
 		logFile = fopen("vulkan-device.txt", "w");
-	logLine("window %p size %dx%d\n", window, width, height);
+	logLine("display %p window %p size %dx%d\n", display, window, width, height);
 
 	// --- instance
 	VkApplicationInfo app;	memset(&app, 0, sizeof(app));
@@ -3360,7 +3498,16 @@ openDevice(void *window, int32 width, int32 height)
 	const char *extensions[3];
 	uint32 numExtensions = 0;
 	extensions[numExtensions++] = VK_KHR_SURFACE_EXTENSION_NAME;
+#ifdef _WIN32
 	extensions[numExtensions++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
+#else
+	if(!instanceExtensionAvailable(VK_KHR_XLIB_SURFACE_EXTENSION_NAME)){
+		logLine("%s is not offered by this driver: it cannot present to an "
+		        "X11 window\n", VK_KHR_XLIB_SURFACE_EXTENSION_NAME);
+		return 0;
+	}
+	extensions[numExtensions++] = VK_KHR_XLIB_SURFACE_EXTENSION_NAME;
+#endif
 
 	bool32 validation = validationRequested();
 	const char *layers[1];
@@ -3409,16 +3556,8 @@ openDevice(void *window, int32 width, int32 height)
 	}
 
 	// --- surface
-	VkWin32SurfaceCreateInfoKHR surfaceInfo;
-	memset(&surfaceInfo, 0, sizeof(surfaceInfo));
-	surfaceInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-	surfaceInfo.hinstance = GetModuleHandle(NULL);
-	surfaceInfo.hwnd = (HWND)window;
-	r = vkCreateWin32SurfaceKHR(vk.instance, &surfaceInfo, nil, &vk.surface);
-	if(r != VK_SUCCESS){
-		logLine("vkCreateWin32SurfaceKHR failed: %d\n", (int)r);
+	if(!createSurface(display, window))
 		return 0;
-	}
 
 	// --- adapter
 	uint32 count = 0;
@@ -3556,11 +3695,10 @@ openDevice(void *window, int32 width, int32 height)
 	// size to present at when the caller did not name one: creating the swap
 	// chain at a guessed size would only resize on the first frame.
 	if(width <= 0 || height <= 0){
-		RECT r;
-		if(window && GetClientRect((HWND)window, &r) &&
-		   r.right > r.left && r.bottom > r.top){
-			width = r.right - r.left;
-			height = r.bottom - r.top;
+		int32 cw, ch;
+		if(clientArea(window, &cw, &ch)){
+			width = cw;
+			height = ch;
 			logLine("swap chain takes the window's client size %dx%d\n", width, height);
 		}
 	}
@@ -3570,9 +3708,10 @@ openDevice(void *window, int32 width, int32 height)
 		return 0;
 
 	deviceInfo.real = 1;
+	deviceInfo.display = display;
 	deviceInfo.window = window;
 	vk.real = true;
-	buildVideoModeList(window);
+	buildVideoModeList(display, window);
 	logLine("adapter %s vendor 0x%04x device 0x%04x api %u.%u.%u validation %d\n",
 	        deviceInfo.adapter, deviceInfo.vendorId, deviceInfo.deviceId,
 	        (deviceInfo.apiVersion >> 22) & 0x7F,
@@ -3594,7 +3733,7 @@ deviceSystem(DeviceReq req, void *arg, int32 n)
 			EngineOpenParams *params = (EngineOpenParams*)arg;
 			int32 w = params->width > 0 ? params->width : 0;
 			int32 h = params->height > 0 ? params->height : 0;
-			if(!openDevice(params->window, w, h)){
+			if(!openDevice(params->display, params->window, w, h)){
 				logLine("no usable device, the counted path takes over\n");
 				releaseAll();
 			}

@@ -106,21 +106,9 @@ static uint32 numCoralPipes;
 
 // --- binding -------------------------------------------------------------
 
-static VkBlendFactor
-blendFactor(uint32 rw)
-{
-	switch(rw){
-	case BLENDZERO: return VK_BLEND_FACTOR_ZERO;
-	case BLENDONE: return VK_BLEND_FACTOR_ONE;
-	case BLENDSRCCOLOR: return VK_BLEND_FACTOR_SRC_COLOR;
-	case BLENDINVSRCCOLOR: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-	case BLENDSRCALPHA: return VK_BLEND_FACTOR_SRC_ALPHA;
-	case BLENDINVSRCALPHA: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-	case BLENDDESTALPHA: return VK_BLEND_FACTOR_DST_ALPHA;
-	case BLENDINVDESTALPHA: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
-	}
-	return VK_BLEND_FACTOR_ONE;
-}
+// blendFactor lives in vkobj.cpp: the header declares it, and a second copy
+// here is an ODR violation a Microsoft compiler folds away and a POSIX one
+// refuses to link.
 
 // A Coral creation path that fails says so once, by name. A failed pipeline
 // object used for draws is silent: the world simply is not in the frame, and

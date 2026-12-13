@@ -82,7 +82,7 @@ workspace "librw"
 		toolset "v145"
 	filter { "system:linux" }
 		platforms { "linux-x86-null", "linux-x86-gl3",
-		"linux-amd64-null", "linux-amd64-gl3",
+		"linux-amd64-null", "linux-amd64-gl3", "linux-amd64-vulkan",
 		"linux-arm-null", "linux-arm-gl3",
 		"ps2" }
 		if _OPTIONS["gfxlib"] == "sdl2" then
@@ -258,18 +258,24 @@ function findlibs()
 		links { "Xinput9_1_0" }
 	filter { "platforms:*d3d12" }
 		links { "d3d12", "dxgi", "d3dcompiler" }
-	filter { "platforms:*vulkan" }
+	filter { "platforms:*vulkan", "system:windows" }
+		-- On Windows the import library and the headers come from the SDK.
 		links { "vulkan-1" }
 		local vkdir = vulkansdkdir()
 		if vkdir then
 			includedirs { path.join(vkdir, "Include") }
 			libdirs { path.join(vkdir, "Lib") }
 		else
-			-- The build fails in the source with one sentence that names the
-			-- two ways to point at an SDK, instead of failing on a missing
-			-- header path nobody can act on.
+			-- The build fails in the source with one sentence that names
+			-- the two ways to point at an SDK, instead of failing on a
+			-- missing header path nobody can act on.
 			defines { "RW_VULKAN_NO_SDK" }
 		end
+	filter { "platforms:*vulkan", "system:linux" }
+		-- On Linux both come from the distribution: vulkan/vulkan.h is on the
+		-- compiler's own path and libvulkan is the loader, so no SDK is needed
+		-- and none is asked for.
+		links { "vulkan" }
 	filter {}
 end
 

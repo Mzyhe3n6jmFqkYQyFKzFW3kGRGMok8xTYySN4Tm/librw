@@ -17,9 +17,17 @@ namespace rw {
 #ifdef RW_VULKAN
 // The window belongs to the host; librw needs the handle and the size it
 // should present at. The handle is void* so this header stays free of
-// windows.h.
+// windows.h and Xlib.h.
+//
+// `display` is the native display the window was made on and `window` the
+// native window handle. On Windows `display` is unused and `window` is the
+// HWND; on X11 `display` is the Display* and `window` the Window id. A platform
+// whose window system has no display handle (Wayland's surface is negotiated
+// through wl_display and wl_surface) fills what it has and the backend's
+// createSurface() arm reads what it needs.
 struct EngineOpenParams
 {
+	void *display;
 	void *window;
 	int32 width;
 	int32 height;
@@ -61,6 +69,7 @@ struct DeviceInfo
 	uint32 presentMode;	// VkPresentModeKHR
 	uint32 imageCount;
 	int32 width, height;
+	void *display;		// the host's native display, X11: Display*
 	void *window;		// the host's handle, kept for a resize with no camera
 	bool32 real;		// a device, a swap chain and a surface exist
 	bool32 validation;	// the Khronos validation layer is on
