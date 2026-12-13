@@ -52,6 +52,18 @@ struct DeviceState
 	// the transition back to a depth target is also tracked.
 	uint32 depthSrv;
 	int32 depthState;
+	/*
+	 * A copy of the frame's depth, taken at the start of the next frame.
+	 *
+	 * The shaded pass cannot sample the depth it is writing: a resource cannot be
+	 * a depth attachment and a shader input at once. The occlusion the object
+	 * program computes is a reading of the *previous* frame's depth, taken by
+	 * copying the depth target into this texture before anything draws - which is
+	 * what the other backend's full-resolution AO does, and the copy is what lets
+	 * it live inside the shaded program instead of in a pass of its own.
+	 */
+	ID3D12Resource *depthSnapshot;
+	uint32 depthSnapshotSrv;
 	// The target the scene is drawing into. It is the backbuffer's RTV unless
 	// CoralHDR is on, in which case it is the floating point scene target; the
 	// shadow pass restores this one when it is done, not the backbuffer.

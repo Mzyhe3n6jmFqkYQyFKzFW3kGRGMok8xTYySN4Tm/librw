@@ -159,6 +159,13 @@ VSOut VSMain(VSIn i)
 #define CORAL_LIGHT_MAX 16
 #define TINT_AMOUNT 0.35
 #define OBJECT_LIFT 1.6
+// The occlusion taps: how fast a depth difference in front of the local plane
+// saturates, and the floor that keeps a reconstruction's own error from
+// darkening an open surface. The pair is a dial's worth of tuning and the
+// default is deliberately conservative - a contact has to be clearly in front
+// of the plane before it darkens anything.
+#define AO_GAIN 220.0
+#define AO_FLOOR 0.55
 
 float3 ToLinear(float3 c)
 {
@@ -192,12 +199,56 @@ float3 AmbientLight(float3 n)
 	return max(ambientC0.rgb + ambientC1.rgb*n.y, 0.0);
 }
 
-// CoralAO's sky visibility would go here; it is off in this phase, so the
-// ambient is the bands and the material's own occlusion channel. The strength
-// being zero is what makes the ground truth on both backends the same frame.
+/*
+ * The occlusion a surface's ambient is multiplied by, computed here from the
+ * frame's depth snapshot.
+ *
+ * Eight taps in a disc in screen space. Each one is compared against the depth
+ * the pixel's *own local plane* predicts there - the plane's gradient comes from
+ * the pixel's own ddx/ddy - and only what stands in front of that plane counts.
+ * The plane term is the whole point: a flat pavement's depth changes at a
+ * constant gradient, so it predicts its neighbours exactly and stays lit, while
+ * a car's underside, a wall's foot and a post's base put geometry in front of
+ * the plane and darken. Device depth is not linear, but a difference against the
+ * local linearisation is small and in the same units, which is all this needs.
+ *
+ * `occlusion.x` is the dial: 0 returns exactly 1.0, so "AO off" is a multiply by
+ * one and not a different frame.
+ */
+#define AO_TAPS 8
+static const float2 aoTaps[AO_TAPS] = {
+	float2( 1.0,  0.0), float2(-1.0,  0.0),
+	float2( 0.0,  1.0), float2( 0.0, -1.0),
+	float2( 0.7,  0.7), float2(-0.7,  0.7),
+	float2( 0.7, -0.7), float2(-0.7, -0.7),
+};
+
 float SkyVisibility(float2 uv)
 {
-	return skyVisTex.SampleLevel(samp0, uv, 0.0);
+	float strength = occlusion.x;
+	if(strength <= 0.0)
+		return 1.0;
+	float2 texel = occlusion.zw;          // 1/width, 1/height
+	float d = skyVisTex.SampleLevel(sampPoint, uv, 0.0).r;
+	float dx = ddx(d);
+	float dy = ddy(d);
+	float radius = occlusion.y;           // taps' radius, in pixels
+	float occ = 0.0;
+	[unroll] for(int i = 0; i < AO_TAPS; i++){
+		float2 o = aoTaps[i]*radius;
+		float dn = skyVisTex.SampleLevel(sampPoint, uv + o*texel, 0.0).r;
+		// A neighbour in front of the plane occludes; the floor keeps the
+		// reconstruction's own error from darkening an open surface.
+		float front = (d + dx*o.x + dy*o.y) - dn;
+		occ += saturate(front*AO_GAIN - AO_FLOOR);
+	}
+	float ao = 1.0 - strength*saturate(occ*(1.0/AO_TAPS));
+	// Where the surface is nearly edge-on the plane fit is worth nothing and the
+	// taps straddle a silhouette, which darkens a whole grazing band instead of a
+	// contact. The gradient relative to the pixel's own depth says how edge-on it
+	// is, and the occlusion fades out there rather than painting a stripe.
+	float rel = length(float2(dx, dy))/max(d, 1e-4);
+	return lerp(1.0, ao, 1.0 - smoothstep(0.008, 0.03, rel));
 }
 
 float2 EnvBRDF(float NoV, float rough)
@@ -1172,10 +1223,11 @@ objBeginAtomic(Atomic *atomic)
 	if(shadow == 0xFFFFFFFF)
 		shadow = whiteSrvSlot();
 	d12.list->SetGraphicsRootDescriptorTable(9, srvGpu(shadow));
-	// The AO visibility: the pass's blurred result when it has one, white
-	// otherwise, so "AO off" multiplies env by exactly 1.
-	uint32 visibility = aoSkySrv();
-	if(visibility == 0xFFFFFFFF)
+	// The occlusion: computed in this program from the frame's depth snapshot
+	// (see the shader's SkyVisibility). The old AO pass is not bound here at all,
+	// so what the picture does with AO on cannot come from that path.
+	uint32 visibility = d12.depthSnapshotSrv;
+	if(visibility == 0xFFFFFFFF || d12.depthSnapshot == nil)
 		visibility = whiteSrvSlot();
 	d12.list->SetGraphicsRootDescriptorTable(10, srvGpu(visibility));
 	return 1;

@@ -443,6 +443,10 @@ releaseBackbuffers(void)
 		d12.depth->Release();
 		d12.depth = nil;
 	}
+	if(d12.depthSnapshot){
+		d12.depthSnapshot->Release();
+		d12.depthSnapshot = nil;
+	}
 }
 
 static bool32
@@ -559,6 +563,22 @@ createTargets(void)
 	srv.Texture2D.MipLevels = 1;
 	d12.dev->CreateShaderResourceView(d12.depth, &srv, srvCpu(d12.depthSrv));
 	d12.depthState = (int32)D3D12_RESOURCE_STATE_DEPTH_WRITE;
+
+	// The snapshot the shaded program samples: same size and format as the depth,
+	// a plain texture with no depth view, so it can be a shader input while the
+	// frame draws into the depth itself. No clear value: a committed resource
+	// only carries one when it is a render target or a depth target.
+	D3D12_RESOURCE_DESC snap = depth;
+	snap.Flags = D3D12_RESOURCE_FLAG_NONE;
+	hr = d12.dev->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &snap,
+	                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+	                                      nil, IID_PPV_ARGS(&d12.depthSnapshot));
+	if(FAILED(hr))
+		return 0;
+	if(d12.depthSnapshotSrv == 0xFFFFFFFF)
+		d12.depthSnapshotSrv = allocSrvSlot();
+	d12.dev->CreateShaderResourceView(d12.depthSnapshot, &srv,
+	                                  srvCpu(d12.depthSnapshotSrv));
 	return 1;
 }
 
@@ -713,6 +733,35 @@ beginFrameFor(void)
 
 	ID3D12DescriptorHeap *heaps[1] = { d12.srvHeap };
 	d12.list->SetDescriptorHeaps(1, heaps);
+
+	/*
+	 * The occlusion the shaded program computes reads this frame's depth as a
+	 * texture, and a resource cannot be a depth attachment and a shader input at
+	 * the same time. So the depth is copied into the snapshot here, before
+	 * anything draws: the object program reads the *previous* frame's depth,
+	 * which is what a one-frame-late ambient occlusion has always been.
+	 */
+	if(d12.depth != nil && d12.depthSnapshot != nil){
+		D3D12_RESOURCE_BARRIER b[2];
+		memset(b, 0, sizeof(b));
+		b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b[0].Transition.pResource = d12.depth;
+		b[0].Transition.Subresource = 0;
+		b[0].Transition.StateBefore = (D3D12_RESOURCE_STATES)d12.depthState;
+		b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+		b[1].Transition.pResource = d12.depthSnapshot;
+		b[1].Transition.Subresource = 0;
+		b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+		b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+		d12.list->ResourceBarrier(2, b);
+		d12.list->CopyResource(d12.depthSnapshot, d12.depth);
+		b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+		b[0].Transition.StateAfter = (D3D12_RESOURCE_STATES)d12.depthState;
+		b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+		b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+		d12.list->ResourceBarrier(2, b);
+	}
 
 	// The buffer was shown, is new, or is in COMMON; either way it has to be a
 	// render target before a clear or a draw touches it.
